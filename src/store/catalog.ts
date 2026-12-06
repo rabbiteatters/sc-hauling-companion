@@ -1,14 +1,18 @@
 import {
   buildMissionNameOptions,
   fetchCommodities,
+  fetchGameVersions,
   fetchLocations,
   fetchShips,
   type CommodityInfo,
+  type GameChannel,
+  type GameVersions,
 } from '../api/uex'
 import {
   locationsShareScope,
   type HaulScope,
 } from '../lib/haulScope'
+import { loadGameChannel, saveGameChannel } from '../lib/gameChannel'
 import { listScmdbGivers } from '../lib/scmdbDemo'
 import type { Location, Ship } from '../types'
 
@@ -24,7 +28,15 @@ export interface CatalogState {
   commodities: CommodityInfo[]
   givers: string[]
   missionNames: string[]
+  /** LIVE or PTU channel for UEX game data. */
+  gameChannel: GameChannel
+  /** Patch string for the active channel, e.g. 4.10.3. */
+  gameVersion: string | null
+  gameVersions: GameVersions | null
   loading: boolean
+  /** 0–1 while loading; null when idle. */
+  loadProgress: number | null
+  loadStatus: string | null
   error: string | null
   loadedAt: number | null
 }
@@ -37,7 +49,12 @@ let state: CatalogState = {
   commodities: [],
   givers: [],
   missionNames: [],
+  gameChannel: loadGameChannel(),
+  gameVersion: null,
+  gameVersions: null,
   loading: false,
+  loadProgress: null,
+  loadStatus: null,
   error: null,
   loadedAt: null,
 }
@@ -523,23 +540,72 @@ export function locationsByBody(): Record<string, Location[]> {
 }
 
 export async function loadCatalog(
-  opts: { refreshScmdb?: boolean } = {},
+  opts: { refreshScmdb?: boolean; channel?: GameChannel } = {},
 ): Promise<void> {
   if (state.loading) return
-  state = { ...state, loading: true, error: null }
-  emit()
+  const withScmdb = Boolean(opts.refreshScmdb)
+  const total = withScmdb ? 5 : 4
+  let done = 0
+  const setProgress = (status: string, force?: number) => {
+    const progress =
+      force ?? Math.min(0.95, Math.max(0.06, done / total))
+    state = {
+      ...state,
+      loading: true,
+      error: null,
+      loadProgress: progress,
+      loadStatus: status,
+    }
+    emit()
+  }
+
+  setProgress(
+    withScmdb ? 'Refreshing ships, locations & hauls…' : 'Loading ships & locations…',
+    0.03,
+  )
   try {
+    const tick = (label: string) => {
+      done += 1
+      setProgress(label)
+    }
+
+    let channel = opts.channel ?? state.gameChannel ?? loadGameChannel()
+    let gameVersions: GameVersions = state.gameVersions ?? { live: null, ptu: null }
+    try {
+      gameVersions = await fetchGameVersions()
+      tick('Game version loaded')
+    } catch {
+      tick('Game version unavailable')
+    }
+    if (channel === 'ptu' && !gameVersions.ptu) channel = 'live'
+    saveGameChannel(channel)
+    const gameVersion =
+      channel === 'ptu' ? gameVersions.ptu : gameVersions.live
+    state = { ...state, gameChannel: channel, gameVersion, gameVersions }
+    emit()
+
     const [ships, locations, commodities] = await Promise.all([
-      fetchShips(),
-      fetchLocations(),
-      fetchCommodities(),
+      fetchShips({ channel, gameVersion }).then((value) => {
+        tick('Ships loaded')
+        return value
+      }),
+      fetchLocations().then((value) => {
+        tick('Locations loaded')
+        return value
+      }),
+      fetchCommodities().then((value) => {
+        tick('Commodities loaded')
+        return value
+      }),
     ])
     // SCMDB demos + active givers: only when Refresh data is pressed (schedule is separate)
-    if (opts.refreshScmdb) {
+    if (withScmdb) {
+      setProgress('Refreshing haul demos…')
       const { refreshScmdbHaulCatalog } = await import('../lib/scmdbDemo')
       await refreshScmdbHaulCatalog().catch(() => {
         /* soft-fail — Demo keeps cache/bundle */
       })
+      tick('Haul demos updated')
     }
     const destNames = locations
       .filter((l) => /station|harbor|point|hex/i.test(l.name))
@@ -550,7 +616,12 @@ export async function loadCatalog(
       commodities,
       givers: listScmdbGivers(),
       missionNames: buildMissionNameOptions(destNames),
+      gameChannel: channel,
+      gameVersion,
+      gameVersions,
       loading: false,
+      loadProgress: null,
+      loadStatus: null,
       error: null,
       loadedAt: Date.now(),
     }
@@ -559,11 +630,22 @@ export async function loadCatalog(
     state = {
       ...state,
       loading: false,
+      loadProgress: null,
+      loadStatus: null,
       error: err instanceof Error ? err.message : 'Failed to load catalog',
     }
     emit()
     throw err
   }
+}
+
+/** Switch LIVE / PTU and reload UEX catalog data for that channel. */
+export async function setGameChannel(channel: GameChannel): Promise<void> {
+  if (state.gameChannel === channel && state.loadedAt) return
+  saveGameChannel(channel)
+  state = { ...state, gameChannel: channel }
+  emit()
+  await loadCatalog({ channel, refreshScmdb: false })
 }
 
 /** Re-read active hauling givers from the SCMDB catalog (after scheduled refresh). */

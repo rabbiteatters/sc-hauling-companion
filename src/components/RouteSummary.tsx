@@ -43,6 +43,8 @@ interface Props {
     commodity?: string,
   ) => void
   onLoadNote: (missionId: string, commodity: string | undefined, note: string) => void
+  /** Hold rack presets e.g. "Front of rack 1". */
+  loadNotePresets?: string[]
   readOnly?: boolean
   /** Loads, unloads, and remaining stops can change. Missions stay fixed. */
   limited?: boolean
@@ -66,6 +68,7 @@ export function RouteSummary({
   onMoveGroup,
   onAmendPickup,
   onLoadNote,
+  loadNotePresets = [],
   readOnly = false,
   limited = false,
 }: Props) {
@@ -235,6 +238,7 @@ export function RouteSummary({
                         confirmed={a.confirmed}
                         balanced={a.balanced}
                         note={a.loadNote}
+                        notePresets={loadNotePresets}
                         boxes={a.boxes}
                         kind="pickup"
                         marked={doneActions.has(
@@ -286,6 +290,7 @@ export function RouteSummary({
                         confirmed={a.confirmed}
                         balanced={a.balanced}
                         note={a.loadNote}
+                        notePresets={loadNotePresets}
                         boxes={a.boxes}
                         kind="dropoff"
                         marked={doneActions.has(
@@ -606,6 +611,7 @@ export function RouteSummary({
                         confirmed={a.confirmed}
                         balanced={a.balanced}
                         note={a.loadNote}
+                        notePresets={loadNotePresets}
                         boxes={a.boxes}
                         hold={a.cargoAfter}
                         kind="pickup"
@@ -641,6 +647,7 @@ export function RouteSummary({
                         confirmed={a.confirmed}
                         balanced={a.balanced}
                         note={a.loadNote}
+                        notePresets={loadNotePresets}
                         boxes={a.boxes}
                         hold={a.cargoAfter}
                         kind="dropoff"
@@ -667,15 +674,21 @@ export function RouteSummary({
 function LoadNote({
   note,
   onSave,
+  presets = [],
   locked = false,
 }: {
   note?: string
   onSave: (note: string) => void
+  presets?: string[]
   locked?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [value, setValue] = useState(note ?? '')
   const cancelRef = useRef(false)
+  const listId = useMemo(
+    () => `load-note-presets-${Math.random().toString(36).slice(2, 9)}`,
+    [],
+  )
 
   useEffect(() => {
     if (!open) setValue(note ?? '')
@@ -703,35 +716,64 @@ function LoadNote({
   }
 
   return (
-    <input
-      className="load-note-input"
-      autoFocus
-      maxLength={80}
-      placeholder="Load position"
-      aria-label="Load position"
-      value={value}
-      onChange={(e) => {
-        setValue(e.target.value)
-        onSave(e.target.value)
-      }}
-      onBlur={() => {
-        if (cancelRef.current) {
-          cancelRef.current = false
-          setValue(note ?? '')
+    <div className="load-note-edit">
+      <input
+        className="load-note-input"
+        autoFocus
+        maxLength={80}
+        placeholder="Front of rack 1"
+        aria-label="Load position"
+        list={presets.length ? listId : undefined}
+        value={value}
+        onChange={(e) => {
+          setValue(e.target.value)
+          onSave(e.target.value)
+        }}
+        onBlur={() => {
+          if (cancelRef.current) {
+            cancelRef.current = false
+            setValue(note ?? '')
+            setOpen(false)
+            return
+          }
+          onSave(value)
           setOpen(false)
-          return
-        }
-        onSave(value)
-        setOpen(false)
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') e.currentTarget.blur()
-        if (e.key === 'Escape') {
-          cancelRef.current = true
-          e.currentTarget.blur()
-        }
-      }}
-    />
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur()
+          if (e.key === 'Escape') {
+            cancelRef.current = true
+            e.currentTarget.blur()
+          }
+        }}
+      />
+      {presets.length > 0 && (
+        <>
+          <datalist id={listId}>
+            {presets.map((p) => (
+              <option key={p} value={p} />
+            ))}
+          </datalist>
+          <div className="load-note-presets" role="list">
+            {presets.slice(0, 6).map((p) => (
+              <button
+                key={p}
+                type="button"
+                className="ghost load-note-preset"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setValue(p)
+                  onSave(p)
+                  setOpen(false)
+                }}
+              >
+                {p}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
   )
 }
 
@@ -815,6 +857,7 @@ function CargoLine({
   confirmed,
   balanced,
   note,
+  notePresets,
   boxes,
   hold,
   kind,
@@ -831,6 +874,7 @@ function CargoLine({
   confirmed?: boolean
   balanced?: boolean
   note?: string
+  notePresets?: string[]
   boxes?: number[]
   hold?: number
   kind: 'pickup' | 'dropoff'
@@ -864,7 +908,12 @@ function CargoLine({
         </div>
       </div>
       <div className="route-step-cargo-actions">
-        <LoadNote note={note} locked={locked} onSave={onNote} />
+        <LoadNote
+          note={note}
+          presets={notePresets}
+          locked={locked}
+          onSave={onNote}
+        />
         {amend && (
           <AmendPickup
             label={commodity}

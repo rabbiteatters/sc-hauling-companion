@@ -1,5 +1,16 @@
 import { HAUL_RANKS, HAUL_TYPES } from '../lib/haulTypes'
 import type { Location, Ship } from '../types'
+import {
+  fetchErkulModularFits,
+  findErkulFit,
+  type ErkulModularFit,
+} from './erkul'
+import {
+  fetchModularCargoFits,
+  findModularFit,
+  resolveScWikiVersion,
+  type ModularCargoFit,
+} from './scWiki'
 
 export { HAUL_RANKS, HAUL_TYPES } from '../lib/haulTypes'
 
@@ -23,16 +34,76 @@ const UEX_BASE = 'https://api.uexcorp.uk/2.0'
 const LOCATIONS_URL =
   'https://cdn.jsdelivr.net/gh/AquatikJustice/SuperCargo@main/data/uex/locations.json'
 
+export type GameChannel = 'live' | 'ptu'
+
+export interface GameVersions {
+  live: string | null
+  ptu: string | null
+}
+
 interface UexVehicle {
   id: number
   name: string
   name_full: string
   company_name: string | null
   scu: number
+  id_parent?: number
+  is_addon?: number
   is_cargo?: number
   is_spaceship?: number
   is_ground_vehicle?: number
   container_sizes?: string
+}
+
+/**
+ * Last-resort modular SCU when Erkul + Star Citizen Wiki lack data.
+ * Prefer Erkul LIVE/PTU dumps, then wiki cargo grids.
+ */
+const MODULAR_SHIP_FALLBACKS: Record<
+  number,
+  { baseScu: number; cargoModuleScu: number; cargoName: string }
+> = {
+  // RSI Galaxy — hangar 64 + cargo module 656
+  90: {
+    baseScu: 64,
+    cargoModuleScu: 656,
+    cargoName: 'RSI Galaxy + Cargo Module',
+  },
+  // RSI Aurora Mk II — hull 2 + TS module 6
+  278: {
+    baseScu: 2,
+    cargoModuleScu: 6,
+    cargoName: 'RSI Aurora Mk II + Cargo Module',
+  },
+}
+
+export interface FetchShipsOptions {
+  channel?: GameChannel
+  /** UEX patch string for the channel, e.g. "4.10.3" / "5.0.0" */
+  gameVersion?: string | null
+}
+
+function parseContainerSizes(raw: string | null | undefined): number[] {
+  return (raw || '')
+    .split(',')
+    .map((x) => Number(x.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+}
+
+function toShip(
+  id: string,
+  name: string,
+  manufacturer: string,
+  cargoScu: number,
+  containerSizes: number[],
+): Ship {
+  return {
+    id,
+    name,
+    manufacturer,
+    cargoScu,
+    ...(containerSizes.length ? { containerSizes } : {}),
+  }
 }
 
 interface UexCommodity {
@@ -99,6 +170,25 @@ async function uexGet<T>(path: string): Promise<T[]> {
   return json.data
 }
 
+/** LIVE / PTU patch strings UEX currently operates. */
+export async function fetchGameVersions(): Promise<GameVersions> {
+  const res = await fetch(`${UEX_BASE}/game_versions`, {
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) throw new Error(`UEX /game_versions failed (${res.status})`)
+  const json = (await res.json()) as {
+    status: string
+    data?: { live?: string | null; ptu?: string | null }
+    message?: string
+  }
+  if (json.status !== 'ok' || !json.data || typeof json.data !== 'object') {
+    throw new Error(json.message || `UEX /game_versions returned ${json.status}`)
+  }
+  const live = String(json.data.live || '').trim() || null
+  const ptu = String(json.data.ptu || '').trim() || null
+  return { live, ptu }
+}
+
 function slug(s: string): string {
   return s
     .toLowerCase()
@@ -107,27 +197,173 @@ function slug(s: string): string {
     .replace(/^-|-$/g, '')
 }
 
-/** Cargo-capable ships from UEX /vehicles */
-export async function fetchShips(): Promise<Ship[]> {
+type ModularFit = {
+  baseScu: number
+  moduleScu: number
+  fittedScu: number
+  maxContainer?: number
+}
+
+function asFit(
+  src: ErkulModularFit | ModularCargoFit | undefined,
+): ModularFit | undefined {
+  if (!src || src.moduleScu <= 0) return undefined
+  return {
+    baseScu: src.baseScu,
+    moduleScu: src.moduleScu,
+    fittedScu: src.fittedScu,
+    ...('maxContainer' in src && src.maxContainer
+      ? { maxContainer: src.maxContainer }
+      : {}),
+  }
+}
+
+/**
+ * Cargo-capable ships from UEX /vehicles, with modular cargo from
+ * Erkul LIVE/PTU dumps (primary), then Star Citizen Wiki, then fallbacks.
+ */
+export async function fetchShips(opts: FetchShipsOptions = {}): Promise<Ship[]> {
+  const channel = opts.channel ?? 'live'
   const vehicles = await uexGet<UexVehicle>('/vehicles')
-  const ships = vehicles
-    .filter((v) => (v.scu ?? 0) > 0 && !v.is_ground_vehicle)
-    .map((v) => ({
-      id: String(v.id),
-      name: v.name_full || v.name,
-      manufacturer: v.company_name || 'Unknown',
-      cargoScu: Math.round(Number(v.scu) || 0),
-      containerSizes: (v.container_sizes || '')
-        .split(',')
-        .map((x) => Number(x.trim()))
-        .filter((n) => Number.isFinite(n) && n > 0),
-    }))
-    .filter((s) => s.cargoScu > 0)
-    .sort((a, b) => a.name.localeCompare(b.name))
+  const byId = new Map(vehicles.map((v) => [v.id, v]))
+
+  let erkulFits: ErkulModularFit[] = []
+  try {
+    erkulFits = (await fetchErkulModularFits(channel)).fits
+  } catch {
+    erkulFits = []
+  }
+
+  let wikiFits: ModularCargoFit[] = []
+  if (!erkulFits.length) {
+    try {
+      const wikiVersion = await resolveScWikiVersion(channel, opts.gameVersion)
+      wikiFits = await fetchModularCargoFits(wikiVersion)
+    } catch {
+      wikiFits = []
+    }
+  }
+
+  const findFit = (shortName: string, fullName: string): ModularFit | undefined =>
+    asFit(findErkulFit(erkulFits, shortName)) ||
+    asFit(findErkulFit(erkulFits, fullName)) ||
+    asFit(findModularFit(wikiFits, shortName)) ||
+    asFit(findModularFit(wikiFits, fullName))
+
+  const ships: Ship[] = []
+  const handledParents = new Set<number>()
+
+  for (const v of vehicles) {
+    if (v.is_addon || v.is_ground_vehicle) continue
+
+    const shortName = (v.name || '').trim()
+    const fullName = (v.name_full || v.name || '').trim()
+    const mod = findFit(shortName, fullName)
+    const fallback = MODULAR_SHIP_FALLBACKS[v.id]
+
+    const uexScu = Math.round(Number(v.scu) || 0)
+    // Prefer Erkul/wiki base when UEX is missing/wrong (e.g. Galaxy 468).
+    const baseScu = mod
+      ? mod.baseScu > 0
+        ? mod.baseScu
+        : uexScu > 0
+          ? uexScu
+          : fallback?.baseScu ?? 0
+      : fallback
+        ? fallback.baseScu
+        : uexScu
+
+    const hasModular = (mod && mod.moduleScu > 0) || Boolean(fallback)
+    if (baseScu <= 0 && !hasModular) continue
+
+    const name = fullName || shortName
+    const manufacturer = v.company_name || 'Unknown'
+    let sizes = parseContainerSizes(v.container_sizes)
+    if (mod?.maxContainer && !sizes.includes(mod.maxContainer)) {
+      sizes = [...sizes, mod.maxContainer].sort((a, b) => a - b)
+    }
+
+    if (baseScu > 0) {
+      ships.push(toShip(String(v.id), name, manufacturer, baseScu, sizes))
+    }
+
+    if (mod && mod.moduleScu > 0) {
+      handledParents.add(v.id)
+      // TEMP_* / Erkul fitted vs UEX base + module (Retaliator wiki/erkul base 0).
+      const fitted = Math.max(mod.fittedScu, baseScu + mod.moduleScu)
+      if (fitted > 0) {
+        ships.push(
+          toShip(
+            `${v.id}-cargo`,
+            `${name} + Cargo Module`,
+            manufacturer,
+            fitted,
+            sizes,
+          ),
+        )
+      }
+      continue
+    }
+
+    if (fallback) {
+      handledParents.add(v.id)
+      const fitted = fallback.baseScu + fallback.cargoModuleScu
+      if (fitted > 0) {
+        ships.push(
+          toShip(
+            `${v.id}-cargo`,
+            fallback.cargoName,
+            manufacturer,
+            fitted,
+            sizes,
+          ),
+        )
+      }
+    }
+  }
+
+  // UEX cargo addons with real SCU when Erkul/wiki missed the hull
+  const addonScuByParent = new Map<number, number>()
+  for (const v of vehicles) {
+    if (!v.is_addon || !v.is_cargo) continue
+    const parentId = Number(v.id_parent) || 0
+    if (!parentId || handledParents.has(parentId)) continue
+    const scu = Math.round(Number(v.scu) || 0)
+    if (scu <= 0) continue
+    addonScuByParent.set(parentId, (addonScuByParent.get(parentId) ?? 0) + scu)
+  }
+
+  for (const [parentId, moduleScu] of addonScuByParent) {
+    const parent = byId.get(parentId)
+    if (!parent || parent.is_ground_vehicle) continue
+    const mod = findFit(parent.name, parent.name_full || '')
+    const baseScu = mod?.baseScu
+      ? mod.baseScu
+      : Math.round(Number(parent.scu) || 0)
+    const fitted =
+      mod?.moduleScu && mod.fittedScu > 0
+        ? Math.max(mod.fittedScu, baseScu + moduleScu)
+        : baseScu + moduleScu
+    if (fitted <= 0) continue
+    const manufacturer = parent.company_name || 'Unknown'
+    const parentName = parent.name_full || parent.name
+    ships.push(
+      toShip(
+        `${parentId}-cargo`,
+        mod?.moduleScu
+          ? `${parentName} + Cargo Module`
+          : `${parentName} + Cargo`,
+        manufacturer,
+        fitted,
+        parseContainerSizes(parent.container_sizes),
+      ),
+    )
+  }
 
   // Deduplicate by name keeping highest SCU
   const byName = new Map<string, Ship>()
   for (const s of ships) {
+    if (s.cargoScu <= 0) continue
     const prev = byName.get(s.name)
     if (!prev || s.cargoScu > prev.cargoScu) byName.set(s.name, s)
   }

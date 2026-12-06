@@ -120,6 +120,18 @@ export function sanitizeBoxes(
   return boxes
 }
 
+/**
+ * Same crate list the route shows for a pickup: keep user-confirmed `boxes`
+ * when they still sum to the stop SCU; otherwise pack with mission max unit.
+ */
+export function boxesForPickup(
+  pickup: { scu: number; boxes?: number[] },
+  maxUnitScu: number = DEFAULT_MAX_UNIT_SCU,
+): number[] {
+  const scu = Math.max(0, Math.round(pickup.scu))
+  return sanitizeBoxes(pickup.boxes, scu, maxUnitScu) ?? scuToBoxes(scu, maxUnitScu)
+}
+
 /** Expand size→count map back to total SCU. */
 export function countsToScu(counts: Record<number, number>): number {
   let total = 0

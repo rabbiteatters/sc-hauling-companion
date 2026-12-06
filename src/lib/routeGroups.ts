@@ -1,6 +1,6 @@
 import { stopIsAutoBalance } from './objectives'
 import type { Mission, MissionObjective, OptimizedRoute, RouteLocationGroup, RouteStop } from '../types'
-import { sanitizeBoxes, scuToBoxes } from './spread'
+import { boxesForPickup, scuToBoxes } from './spread'
 
 /** Collapse consecutive actions at the same location into one visit card. */
 export function groupRouteByLocation(stops: RouteStop[]): RouteLocationGroup[] {
@@ -151,8 +151,10 @@ function boxesForStop(mission: Mission | undefined, stop: RouteStop): number[] {
   if (stop.kind === 'pickup') {
     for (const objective of objectives) {
       const pickup = objective.pickups.find((p) => p.locationId === stop.locationId)
-      const boxes = sanitizeBoxes(pickup?.boxes, scu, maxUnit)
-      if (boxes) return boxes
+      if (pickup) {
+        // Prefer stop SCU from the route action when it differs slightly.
+        return boxesForPickup({ ...pickup, scu }, maxUnit)
+      }
     }
     return scuToBoxes(scu, maxUnit)
   }
@@ -161,8 +163,7 @@ function boxesForStop(mission: Mission | undefined, stop: RouteStop): number[] {
   let covered = 0
   for (const objective of objectives) {
     for (const pickup of objective.pickups) {
-      const boxes =
-        sanitizeBoxes(pickup.boxes, pickup.scu, maxUnit) ?? scuToBoxes(pickup.scu, maxUnit)
+      const boxes = boxesForPickup(pickup, maxUnit)
       stored.push(...boxes)
       covered += pickup.scu
     }
@@ -213,4 +214,110 @@ export function enrichStopsWithBoxes(
     }
   })
   return { ...route, stops }
+}
+
+export interface HoldCrate {
+  sizeScu: number
+  key: string
+  label: string
+  loadNote?: string
+}
+
+export interface HoldThroughStep {
+  crates: HoldCrate[]
+  /** 0-based step index used */
+  stepIndex: number
+  stopName: string
+  holdScu: number
+  /** Largest crate still aboard after this stop */
+  maxBoxScu: number
+}
+
+function cargoKey(action: RouteStop): string {
+  return `${action.missionId}:${(action.commodity ?? '').trim()}`
+}
+
+function removeUnload(
+  held: HoldCrate[],
+  key: string,
+  boxes: number[],
+  unloadScu: number,
+) {
+  let need = Math.max(0, Math.round(unloadScu))
+  for (const size of boxes) {
+    if (need <= 0) break
+    const i = held.findIndex((h) => h.key === key && h.sizeScu === size)
+    if (i < 0) continue
+    need -= held[i].sizeScu
+    held.splice(i, 1)
+  }
+  while (need > 0) {
+    const i = held.findIndex((h) => h.key === key)
+    if (i < 0) break
+    need -= held[i].sizeScu
+    held.splice(i, 1)
+  }
+}
+
+/**
+ * Crates aboard from route details through `step`, but only actions the user
+ * marked done (loads enter the hold when checked; unloads leave when checked).
+ */
+export function cratesInHoldThroughStep(
+  route: OptimizedRoute,
+  missions: Mission[],
+  step: number,
+  doneActions: ReadonlySet<string> = new Set(),
+): HoldThroughStep {
+  const enriched = enrichStopsWithBoxes(route, missions)
+  const groups = groupRouteByLocation(enriched.stops)
+  if (!groups.length) {
+    return { crates: [], stepIndex: 0, stopName: '', holdScu: 0, maxBoxScu: 0 }
+  }
+  const stepIndex = Math.max(0, Math.min(Math.round(step) || 0, groups.length - 1))
+  const byId = new Map(missions.map((m) => [m.id, m]))
+  const held: HoldCrate[] = []
+
+  for (let gi = 0; gi <= stepIndex; gi++) {
+    groups[gi].actions.forEach((action, actionIndex) => {
+      if (!doneActions.has(actionMarkKey(gi, actionIndex))) return
+      const key = cargoKey(action)
+      const code = byId.get(action.missionId)?.code
+      const label =
+        [code, action.commodity || action.missionName].filter(Boolean).join(' · ') ||
+        'Cargo'
+      const boxes = action.boxes?.length
+        ? action.boxes
+        : scuToBoxes(Math.abs(action.cargoDelta), byId.get(action.missionId)?.maxUnitScu ?? 8)
+      if (action.kind === 'pickup') {
+        const note = action.loadNote?.trim()
+        for (const size of boxes) {
+          if (size > 0) {
+            held.push({
+              sizeScu: size,
+              key,
+              label,
+              ...(note ? { loadNote: note } : {}),
+            })
+          }
+        }
+      } else {
+        removeUnload(held, key, boxes, Math.abs(action.cargoDelta))
+      }
+    })
+  }
+
+  const holdScu = held.reduce((s, c) => s + c.sizeScu, 0)
+  let maxBoxScu = 0
+  for (const c of held) {
+    if (c.sizeScu > maxBoxScu) maxBoxScu = c.sizeScu
+  }
+
+  return {
+    crates: held,
+    stepIndex,
+    stopName: groups[stepIndex].locationName,
+    holdScu,
+    maxBoxScu,
+  }
 }

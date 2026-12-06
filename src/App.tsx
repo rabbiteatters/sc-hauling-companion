@@ -12,6 +12,7 @@ import {
   type MissionModalStep,
   type OcrBatchItem,
 } from './components/MissionModal'
+import { HoldPanel } from './components/HoldPanel'
 import { RouteSummary } from './components/RouteSummary'
 
 function LockIcon() {
@@ -35,6 +36,15 @@ import {
 } from './lib/scmdbDemo'
 import { syncGiversFromScmdb } from './store/catalog'
 import { useCatalog } from './hooks/useCatalog'
+import {
+  APP_BUILD_TIME,
+  APP_VERSION,
+  dismissUpdate,
+  fetchRemoteVersion,
+  isNewerBuild,
+  isUpdateDismissed,
+  type RemoteVersion,
+} from './lib/appVersion'
 import {
   loadAppCache,
   saveAppCache,
@@ -512,6 +522,10 @@ export default function App() {
   )
   const [routeRearrange, setRouteRearrange] = useState(false)
   const [routeStep, setRouteStep] = useState(storedRoute?.step ?? 0)
+  const [loadNotePresets, setLoadNotePresets] = useState<string[]>([])
+  const onLoadNotePresets = useCallback((presets: string[]) => {
+    setLoadNotePresets(presets)
+  }, [])
   const [shareGate, setShareGate] = useState<'wait' | 'done'>(
     openingShare ? 'wait' : 'done',
   )
@@ -534,6 +548,8 @@ export default function App() {
   const lockPlanRef = useRef(false)
   const [configCollapsed, setConfigCollapsed] = useState(false)
   const [missionsCollapsed, setMissionsCollapsed] = useState(false)
+  const [workspace, setWorkspace] = useState<'plan' | 'route'>('plan')
+  const hadRouteRef = useRef(false)
   const [missionsRearrangeMode, setMissionsRearrangeMode] = useState(false)
   const [sharedMissionTagKeys, setSharedMissionTagKeys] = useState<
     MissionTagKey[]
@@ -640,10 +656,14 @@ export default function App() {
     }
   }
 
+  const selectedShip = useMemo(
+    () => catalog.ships.find((s) => s.id === shipId) ?? null,
+    [catalog.ships, shipId],
+  )
   const capacityScu = useMemo(() => {
     if (capacityMode === 'custom') return Math.max(0, customScu)
-    return catalog.ships.find((s) => s.id === shipId)?.cargoScu ?? 0
-  }, [capacityMode, customScu, shipId, catalog.ships])
+    return selectedShip?.cargoScu ?? 0
+  }, [capacityMode, customScu, selectedShip])
 
   const activeMissions = useMemo(
     () => missions.filter(isMissionEnabled),
@@ -1322,6 +1342,39 @@ export default function App() {
   // SCMDB demos + givers: refresh at 00:00 / 06:00 / 12:00 / 18:00 (and via Refresh data)
   useEffect(() => startScmdbRefreshSchedule(() => syncGiversFromScmdb()), [])
 
+  useEffect(() => {
+    if (route && !hadRouteRef.current) setWorkspace('route')
+    hadRouteRef.current = Boolean(route)
+  }, [route])
+
+  const [updateDrop, setUpdateDrop] = useState<RemoteVersion | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    const check = async () => {
+      const remote = await fetchRemoteVersion()
+      if (cancelled || !remote || !isNewerBuild(remote)) {
+        if (!cancelled && remote && !isNewerBuild(remote)) setUpdateDrop(null)
+        return
+      }
+      if (isUpdateDismissed(remote)) return
+      setUpdateDrop(remote)
+    }
+    void check()
+    const id = window.setInterval(() => void check(), 5 * 60 * 1000)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void check()
+    }
+    window.addEventListener('focus', onVisible)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+      window.removeEventListener('focus', onVisible)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [])
+
   // Keep editable fields in sync with the OCR image currently being previewed
   useEffect(() => {
     if (modalStep !== 'add' || !ocrPending || ocrPending.applyToMissionId) return
@@ -1633,6 +1686,7 @@ export default function App() {
     setRouteStep(0)
     setConfigCollapsed(true)
     setMissionsCollapsed(true)
+    setWorkspace('route')
   }
 
   function toggleRouteDone(index: number) {
@@ -2155,11 +2209,25 @@ export default function App() {
   }
 
   if (catalog.loading && !catalog.loadedAt) {
+    const pct = Math.round(Math.min(1, Math.max(0, catalog.loadProgress ?? 0.05)) * 100)
     return (
       <div className="app boot">
         <div className="atmosphere" aria-hidden />
         <p className="brand">SC Hauling Companion</p>
-        <p className="hint">Loading ships, locations & mission names from UEX…</p>
+        <p className="hint">
+          {catalog.loadStatus ?? 'Loading ships, locations & mission names from UEX…'}
+        </p>
+        <div
+          className="catalog-progress"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct}
+          aria-label="Loading catalog"
+        >
+          <i style={{ width: `${Math.max(pct, 6)}%` }} />
+        </div>
+        <p className="catalog-progress-pct">{pct}%</p>
       </div>
     )
   }
@@ -2177,43 +2245,157 @@ export default function App() {
     )
   }
 
+  const refreshPct = catalog.loading
+    ? Math.round(Math.min(1, Math.max(0, catalog.loadProgress ?? 0.05)) * 100)
+    : 0
+
   return (
     <div className="app">
       <div className="atmosphere" aria-hidden />
+      {catalog.loading && (
+        <div
+          className="catalog-refresh-bar"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={refreshPct}
+          aria-label={catalog.loadStatus ?? 'Refreshing data'}
+        >
+          <i style={{ width: `${Math.max(refreshPct, 6)}%` }} />
+        </div>
+      )}
+      {updateDrop && (
+        <div className="update-hint" role="status">
+          <span>
+            Update <strong>v{updateDrop.version}</strong> is ready
+          </span>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => window.location.reload()}
+          >
+            Reload
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => {
+              dismissUpdate(updateDrop)
+              setUpdateDrop(null)
+            }}
+          >
+            Later
+          </button>
+        </div>
+      )}
 
       <header className="topbar">
         <div className="brand-block">
           <p className="brand">SC Hauling Companion</p>
           <p className="tagline">
-            Live UEX ships & locations · every stop routed · crate size per mission
+            {catalog.loading
+              ? catalog.loadStatus ?? 'Refreshing ships, locations & haul info…'
+              : 'Live UEX ships & locations · every stop routed · crate size per mission'}
           </p>
         </div>
-        <div className="topbar-actions">
-          <button type="button" className="ghost" onClick={() => void catalog.reload()}>
-            Refresh data
-          </button>
-          <button
-            type="button"
-            className="ghost"
-            disabled={!missions.length}
-            title="Share an all-edit link, a loads-and-stops link, and a view-only link"
-            onClick={openShare}
-          >
-            Share
-          </button>
-        <button
-          type="button"
-            className="primary calc-btn"
-            onClick={runOptimize}
-            disabled={lockPlan || !activeMissions.length || !startId}
-        >
-            Calculate optimal route
-        </button>
+        <div className="topbar-right">
+          <div className="topbar-meta">
+            <span className="app-version" title={`App build ${APP_BUILD_TIME}`}>
+              v{APP_VERSION}
+            </span>
+            <span
+              className="game-version"
+              title={
+                catalog.gameVersions
+                  ? `UEX LIVE ${catalog.gameVersions.live || '—'} · PTU ${catalog.gameVersions.ptu || '—'}`
+                  : 'Star Citizen game data version from UEX'
+              }
+            >
+              {catalog.gameVersion ? `SC ${catalog.gameVersion}` : 'SC —'}
+            </span>
+            <div className="channel-toggle" role="group" aria-label="Game data channel">
+              <button
+                type="button"
+                className={catalog.gameChannel === 'live' ? 'active' : ''}
+                disabled={catalog.loading}
+                onClick={() => void catalog.setChannel('live')}
+              >
+                LIVE
+              </button>
+              <button
+                type="button"
+                className={catalog.gameChannel === 'ptu' ? 'active' : ''}
+                disabled={catalog.loading || !catalog.gameVersions?.ptu}
+                title={
+                  catalog.gameVersions?.ptu
+                    ? `Use PTU data (${catalog.gameVersions.ptu})`
+                    : 'No PTU version from UEX right now'
+                }
+                onClick={() => void catalog.setChannel('ptu')}
+              >
+                PTU
+              </button>
+            </div>
+          </div>
+          <div className="topbar-actions">
+            <button
+              type="button"
+              className="ghost"
+              disabled={catalog.loading}
+              onClick={() => void catalog.reload()}
+            >
+              {catalog.loading ? `Refreshing ${refreshPct}%` : 'Refresh data'}
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              disabled={!missions.length}
+              title="Share an all-edit link, a loads-and-stops link, and a view-only link"
+              onClick={openShare}
+            >
+              Share
+            </button>
+            <button
+              type="button"
+              className="primary calc-btn"
+              onClick={runOptimize}
+              disabled={lockPlan || !activeMissions.length || !startId}
+            >
+              Calculate optimal route
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="shell">
-        <aside className="sidebar">
+      <main className={`shell workspace-${workspace}`}>
+        <div className="workspace-switch" role="tablist" aria-label="Workspace">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspace === 'plan'}
+            className={workspace === 'plan' ? 'active' : ''}
+            onClick={() => setWorkspace('plan')}
+          >
+            Plan
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspace === 'route'}
+            className={workspace === 'route' ? 'active' : ''}
+            onClick={() => setWorkspace('route')}
+          >
+            Route
+            {route ? (
+              <span className="workspace-switch-count">
+                {routeGroups.length}
+              </span>
+            ) : null}
+          </button>
+        </div>
+
+        <aside className="sidebar plan-column">
+          <p className="column-kicker">Plan</p>
           <section className={`panel collapsible${configCollapsed ? ' collapsed' : ''}`}>
             <div
               className="panel-head collapse-bar"
@@ -2642,6 +2824,23 @@ export default function App() {
           </section>
         </aside>
 
+        <div className="route-column">
+          <HoldPanel
+            shipName={
+              capacityMode === 'ship'
+                ? selectedShip?.name ?? null
+                : null
+            }
+            capacityScu={capacityScu}
+            channel={catalog.gameChannel}
+            missions={missions}
+            route={route}
+            step={routeStep}
+            doneActions={doneActions}
+            enabled={!viewOnly || Boolean(selectedShip)}
+            onLoadNotePresets={onLoadNotePresets}
+          />
+          <p className="column-kicker">Route</p>
         <section className={`route-panel panel${viewOnly ? ' plan-locked' : ''}`}>
           <div className="panel-head">
             <h2>Route summary</h2>
@@ -2703,11 +2902,13 @@ export default function App() {
               onMoveGroup={moveRemainingGroup}
               onAmendPickup={amendPickup}
               onLoadNote={setCargoLoadNote}
+              loadNotePresets={loadNotePresets}
               readOnly={viewOnly}
               limited={liveRole === 'run'}
             />
           )}
         </section>
+        </div>
       </main>
 
       <footer className="foot">
@@ -2715,8 +2916,24 @@ export default function App() {
         <a href="https://uexcorp.space/" target="_blank" rel="noreferrer">
           UEX API
         </a>
-        ; locations from UEX terminals + scunpacked coords (via SuperCargo data). Mission
-        titles use in-game haul rank/type patterns. Unofficial community tool.
+        ; modular SCU from{' '}
+        <a href="https://erkul.games/" target="_blank" rel="noreferrer">
+          Erkul
+        </a>
+        ; Hold draft layouts LIVE via{' '}
+        <a
+          href="https://github.com/MRiediger/sc-cargoplan-shipdata"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Motherlode/cargoplan
+        </a>
+        , PTU via{' '}
+        <a href="https://sc-cargo.space/" target="_blank" rel="noreferrer">
+          sc-cargo.space
+        </a>
+        ; locations from UEX terminals + scunpacked coords. Unofficial community
+        tool.
       </footer>
 
       {shareLinks && (
