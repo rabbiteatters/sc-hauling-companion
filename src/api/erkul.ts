@@ -39,7 +39,10 @@ interface ErkulModule {
 /** Inflate Erkul .bin (raw deflate). */
 async function inflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
   const ds = new DecompressionStream('deflate-raw')
-  const stream = new Blob([bytes]).stream().pipeThrough(ds)
+  // Copy into a concrete ArrayBuffer so BlobPart typing accepts it.
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  const stream = new Blob([copy]).stream().pipeThrough(ds)
   return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 

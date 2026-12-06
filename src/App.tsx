@@ -12,7 +12,6 @@ import {
   type MissionModalStep,
   type OcrBatchItem,
 } from './components/MissionModal'
-import { HoldPanel } from './components/HoldPanel'
 import { RouteSummary } from './components/RouteSummary'
 
 function LockIcon() {
@@ -522,10 +521,6 @@ export default function App() {
   )
   const [routeRearrange, setRouteRearrange] = useState(false)
   const [routeStep, setRouteStep] = useState(storedRoute?.step ?? 0)
-  const [loadNotePresets, setLoadNotePresets] = useState<string[]>([])
-  const onLoadNotePresets = useCallback((presets: string[]) => {
-    setLoadNotePresets(presets)
-  }, [])
   const [shareGate, setShareGate] = useState<'wait' | 'done'>(
     openingShare ? 'wait' : 'done',
   )
@@ -2825,21 +2820,6 @@ export default function App() {
         </aside>
 
         <div className="route-column">
-          <HoldPanel
-            shipName={
-              capacityMode === 'ship'
-                ? selectedShip?.name ?? null
-                : null
-            }
-            capacityScu={capacityScu}
-            channel={catalog.gameChannel}
-            missions={missions}
-            route={route}
-            step={routeStep}
-            doneActions={doneActions}
-            enabled={!viewOnly || Boolean(selectedShip)}
-            onLoadNotePresets={onLoadNotePresets}
-          />
           <p className="column-kicker">Route</p>
         <section className={`route-panel panel${viewOnly ? ' plan-locked' : ''}`}>
           <div className="panel-head">
@@ -2902,7 +2882,6 @@ export default function App() {
               onMoveGroup={moveRemainingGroup}
               onAmendPickup={amendPickup}
               onLoadNote={setCargoLoadNote}
-              loadNotePresets={loadNotePresets}
               readOnly={viewOnly}
               limited={liveRole === 'run'}
             />
@@ -2920,17 +2899,14 @@ export default function App() {
         <a href="https://erkul.games/" target="_blank" rel="noreferrer">
           Erkul
         </a>
-        ; Hold draft layouts LIVE via{' '}
+        {' '}
+        and{' '}
         <a
-          href="https://github.com/MRiediger/sc-cargoplan-shipdata"
+          href="https://star-citizen.wiki/"
           target="_blank"
           rel="noreferrer"
         >
-          Motherlode/cargoplan
-        </a>
-        , PTU via{' '}
-        <a href="https://sc-cargo.space/" target="_blank" rel="noreferrer">
-          sc-cargo.space
+          Star Citizen Wiki
         </a>
         ; locations from UEX terminals + scunpacked coords. Unofficial community
         tool.
