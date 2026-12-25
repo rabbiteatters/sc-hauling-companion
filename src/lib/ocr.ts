@@ -11,16 +11,19 @@ import {
   resolveContractLocation,
   type HaulMatchContext,
 } from '../store/catalog'
-import { haulScopeOf, locationsShareScope } from './haulScope'
+import { haulScopeOf, locationsShareScope, type HaulScope } from './haulScope'
 import type { HaulType, Location, Mission, OcrRegionId, OcrRegionMap } from '../types'
 import {
   DEFAULT_HAUL_TYPE,
   inferHaulType,
+  buildAutoMissionName,
   parseHaulRank,
   parseHaulType,
 } from './haulTypes'
 import {
   parseAllDeliverLines,
+  parseConstructionLegs,
+  parseConstructionTitle,
   parseGiverName,
   parseRewardAmount,
   parseRewardAmountFromFull,
@@ -402,6 +405,11 @@ export function parseMissionText(text: string): Mission[] {
   const cleaned = unwrapObjectiveText(text.replace(/\r/g, '\n'))
   const stellar = parseStellarHaul(cleaned)
   if (stellar) return [stellar]
+  // A Construction Run that failed to parse must not fall through to the
+  // loose “16 SCU” block parser — that invents the wrong cargo and stops.
+  if (parseConstructionTitle(cleaned) || /del[il1]ver\s+[A-Za-z].+\sto\s+/i.test(cleaned)) {
+    return []
+  }
 
   const missions: Mission[] = []
   for (const block of splitBlocks(cleaned)) {
@@ -598,11 +606,131 @@ function findPickupsInText(
   return pickupIds
 }
 
+function constructionTitleOf(...parts: string[]): string | undefined {
+  for (const part of parts) {
+    const title = parseConstructionTitle(part)
+    if (title) return title
+  }
+  return undefined
+}
+
+function haulTypeForStops(title: string, locs: Location[]): HaulType {
+  const size = /\blarge\b/i.test(title) ? 'Large' : /\bsmall\b/i.test(title) ? 'Small' : 'Medium'
+  const scope: HaulScope =
+    locs.length < 2
+      ? 'planetary'
+      : locs.every((loc) => locationsShareScope(locs[0], loc, 'local'))
+        ? 'local'
+        : locs.every((loc) => locationsShareScope(locs[0], loc, 'planetary'))
+          ? 'planetary'
+          : locs.every((loc) => locationsShareScope(locs[0], loc, 'stellar'))
+            ? 'stellar'
+            : 'interstellar'
+  // There is no "Local Large Haul" type, so a Large run keeps its size as planetary.
+  const named = scope === 'local' && size === 'Large' ? 'planetary' : scope
+  return `${named[0].toUpperCase()}${named.slice(1)} ${size} Haul` as HaulType
+}
+
+function parseConstructionHaul(
+  text: string,
+  regions: OcrRegionTexts | undefined,
+  infoExtra: InfoOcrExtra | undefined,
+): Mission | null {
+  const fullFallback = unwrapObjectiveText(regions?.full?.trim() || text)
+  const objText = objectivesText(regions, text)
+  const titleText = regions?.title?.trim() || ''
+  const rewardText = regions?.reward?.trim() || ''
+  const giverText = regions?.giver?.trim() || ''
+  const infoText = regions?.info?.trim() || ''
+  const objectivesCrop = objectivesCropOnly(regions)
+  const title =
+    constructionTitleOf(titleText, fullFallback, objText, text) ??
+    parseConstructionTitle(titleText)
+
+  let legs = parseConstructionLegs(objectivesCrop)
+  if (!legs.length) legs = parseConstructionLegs(objText)
+  if (!legs.length) legs = parseConstructionLegs(fullFallback)
+  if (!legs.length) legs = parseConstructionLegs(text)
+  if (!legs.length) return null
+  if (!title && !/multi-delivery/i.test(`${titleText}\n${fullFallback}\n${text}`)) {
+    // Old “Deliver 0/N SCU of X to Y” contracts stay on the stellar parser.
+    if (!legs.every((leg) => leg.pickupRaw)) return null
+  }
+
+  const dropCtx = createLocationResolveCtx({ nyxOnDuplicate: false })
+  const pickCtx = createLocationResolveCtx({ nyxOnDuplicate: false })
+  const objectives = []
+  const resolvedLocs: Location[] = []
+  for (const leg of legs) {
+    const drop = resolveContractLocation(leg.dropRaw, dropCtx)
+    const pickupRaw = leg.pickupRaw
+    const pickup = pickupRaw ? resolveContractLocation(pickupRaw, pickCtx) : undefined
+    if (!drop || !pickup) continue
+    resolvedLocs.push(pickup, drop)
+    objectives.push(
+      createEmptyObjective({
+        commodity: leg.commodity,
+        totalScu: leg.totalScu,
+        pickups: [{ locationId: pickup.id, scu: leg.totalScu, confirmed: false }],
+        dropoffs: [{ locationId: drop.id, scu: leg.totalScu }],
+      }),
+    )
+  }
+  if (!objectives.length) return null
+
+  const pickupIds = [...new Set(objectives.flatMap((o) => o.pickups.map((p) => p.locationId)))]
+  const dropoffIds = [...new Set(objectives.flatMap((o) => o.dropoffs.map((d) => d.locationId)))]
+  const totalScu = objectives.reduce((s, o) => s + o.totalScu, 0)
+  const haulTitle = title ?? 'Multi-Delivery Construction Run'
+  // Size comes from this contract's title only; the sidebar lists other sizes.
+  const haulType = haulTypeForStops(haulTitle, resolvedLocs)
+  const giver =
+    parseGiverName(giverText, { regionCrop: true }) ??
+    parseGiverName(fullFallback, { regionCrop: false }) ??
+    parseGiverName(text, { regionCrop: false })
+  const name = buildAutoMissionName({
+    giver,
+    haulType,
+    from: pickupIds.length === 1 ? resolvedLocs.find((l) => l.id === pickupIds[0])?.shortName : 'MULTI',
+    to: dropoffIds.length === 1 ? resolvedLocs.find((l) => l.id === dropoffIds[0])?.shortName : 'MULTI',
+    pickupCount: pickupIds.length,
+    dropoffCount: dropoffIds.length,
+  }) || `${haulTitle} | ${totalScu} SCU`
+
+  const maxUnitScu =
+    pickMaxCrateSize([
+      { text: infoExtra?.infoBlob, loose: true, weight: 4 },
+      { text: infoExtra?.infoMask, loose: true, weight: 3 },
+      { text: infoExtra?.infoBlue, loose: true, weight: 2 },
+      { text: infoExtra?.infoPlain, loose: true, weight: 1 },
+      { text: infoText, loose: true, weight: 1 },
+      { text: fullFallback, loose: false, weight: 2 },
+      { text, loose: false, weight: 1 },
+    ]) ?? DEFAULT_MAX_UNIT_SCU
+
+  return createMission({
+    name: name || haulTitle,
+    haulType,
+    giver,
+    commodity: objectives[0]?.commodity,
+    totalScu,
+    maxUnitScu,
+    rewardAuec: parseRewardAmount(rewardText) ?? parseRewardAmountFromFull(fullFallback),
+    pickupIds,
+    dropoffIds,
+    source: 'ocr',
+    objectives,
+  })
+}
+
 function parseStellarHaul(
   text: string,
   regions?: OcrRegionTexts,
   infoExtra?: InfoOcrExtra,
 ): Mission | null {
+  const construction = parseConstructionHaul(text, regions, infoExtra)
+  if (construction) return construction
+
   const fullFallback = unwrapObjectiveText(regions?.full?.trim() || text)
   const objText = objectivesText(regions, text)
   const titleText = regions?.title?.trim() || ''

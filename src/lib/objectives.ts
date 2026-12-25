@@ -112,15 +112,25 @@ export function missionCommodityLabel(objectives: MissionObjective[]): string {
   return `${names.length} commodities`
 }
 
-/** Flatten pickups across objectives (first occurrence wins for confirmed). */
+/** Flatten pickups across objectives, summing SCU when several commodities share a stop. */
 export function flattenPickups(objectives: MissionObjective[]): MissionStop[] {
   const out: MissionStop[] = []
-  const seen = new Set<string>()
+  const byId = new Map<string, MissionStop>()
   for (const o of objectives) {
     for (const p of o.pickups) {
-      if (seen.has(p.locationId)) continue
-      seen.add(p.locationId)
-      out.push(cloneStop(p))
+      const existing = byId.get(p.locationId)
+      if (existing) {
+        const added = cloneStop(p)
+        existing.scu += added.scu
+        existing.confirmed = Boolean(existing.confirmed && added.confirmed)
+        // Chosen crates only still add up if every commodity here has them.
+        if (existing.boxes && added.boxes) existing.boxes = [...existing.boxes, ...added.boxes]
+        else delete existing.boxes
+        continue
+      }
+      const stop = cloneStop(p)
+      byId.set(p.locationId, stop)
+      out.push(stop)
     }
   }
   return out
@@ -128,12 +138,17 @@ export function flattenPickups(objectives: MissionObjective[]): MissionStop[] {
 
 export function flattenDropoffs(objectives: MissionObjective[]): MissionStop[] {
   const out: MissionStop[] = []
-  const seen = new Set<string>()
+  const byId = new Map<string, MissionStop>()
   for (const o of objectives) {
     for (const d of o.dropoffs) {
-      if (seen.has(d.locationId)) continue
-      seen.add(d.locationId)
-      out.push({ locationId: d.locationId, scu: d.scu })
+      const existing = byId.get(d.locationId)
+      if (existing) {
+        existing.scu += Math.max(0, Math.round(d.scu) || 0)
+        continue
+      }
+      const stop = { locationId: d.locationId, scu: Math.max(0, Math.round(d.scu) || 0) }
+      byId.set(d.locationId, stop)
+      out.push(stop)
     }
   }
   return out

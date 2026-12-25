@@ -1,17 +1,16 @@
 import type { OcrRegionId, OcrRegionMap, OcrRegionRect } from '../types'
 
 /** Layout used for OCR runs (last Save / Mark as default). */
-const ACTIVE_KEY = 'sc-hauling-ocr-regions-active-v3'
+const ACTIVE_KEY = 'sc-hauling-ocr-regions-active-v4'
 /** Personal default — “Mark as default”. */
-const DEFAULT_KEY = 'sc-hauling-ocr-regions-default-v3'
-const LEGACY_KEY = 'sc-hauling-ocr-regions-v3'
+const DEFAULT_KEY = 'sc-hauling-ocr-regions-default-v4'
 
 export const DEFAULT_OCR_REGIONS: OcrRegionMap = {
-  title: { x: 0.3, y: 0.06, w: 0.66, h: 0.14 },
-  reward: { x: 0.72, y: 0.21, w: 0.24, h: 0.06 },
-  giver: { x: 0.3, y: 0.21, w: 0.4, h: 0.06 },
-  info: { x: 0.3, y: 0.29, w: 0.66, h: 0.18 },
-  objectives: { x: 0.3, y: 0.5, w: 0.66, h: 0.4 },
+  title: { x: 0.348, y: 0.185, w: 0.3, h: 0.05 },
+  reward: { x: 0.84, y: 0.167, w: 0.08, h: 0.034 },
+  giver: { x: 0.675, y: 0.212, w: 0.24, h: 0.033 },
+  info: { x: 0.348, y: 0.27, w: 0.262, h: 0.48 },
+  objectives: { x: 0.635, y: 0.27, w: 0.285, h: 0.38 },
 }
 
 export const OCR_REGION_LABELS: Record<OcrRegionId, string> = {
@@ -86,16 +85,6 @@ function readKey(key: string): OcrRegionMap | null {
 function writeKey(key: string, regions: OcrRegionMap): void {
   localStorage.setItem(key, JSON.stringify(clampRegionMap(regions)))
 }
-
-function migrateLegacyOnce(): void {
-  if (readKey(ACTIVE_KEY) || readKey(DEFAULT_KEY)) return
-  const legacy = readKey(LEGACY_KEY)
-  if (!legacy) return
-  writeKey(ACTIVE_KEY, legacy)
-  writeKey(DEFAULT_KEY, legacy)
-}
-
-migrateLegacyOnce()
 
 export function loadOcrRegions(): OcrRegionMap {
   return (

@@ -24,7 +24,7 @@ export function parseGiverName(
 
   // Explicit labels only — do NOT match bare “from” (objectives use that)
   const labeled = text.match(
-    /(?:giver|offered\s+by|posted\s+by|contractor|organization|faction)[:\s]+([^\n|;]+)/i,
+    /(?:giver|offered\s+by|posted\s+by|contracted\s+by|contractor|organization|faction)[:\s]+([^\n|;]+)/i,
   )
   if (labeled) {
     const name = cleanGiverName(labeled[1])
@@ -319,12 +319,17 @@ export function unwrapObjectiveText(text: string): string {
     )
 
   for (const raw of lines) {
-    const line = raw.replace(/\u00A0/g, ' ').trim()
+    // A wrapped unit on its own line often reads as "SCcu"
+    const line = raw.replace(/\u00A0/g, ' ').trim().replace(/^sc{1,2}u$/i, 'SCU')
     if (!line) {
       out.push('')
       continue
     }
     const prev = out[out.length - 1]
+    if (line === 'SCU' && /\d\s*$/.test(prev ?? '')) {
+      out[out.length - 1] = `${prev} SCU`
+      continue
+    }
     const incomplete =
       Boolean(prev) &&
       (/[/-]\s*$/.test(prev) ||
@@ -377,12 +382,84 @@ export function parseAllDeliverLines(objText: string): DeliverLine[] {
     // Looser: “0/126 SCU of … to …”
     tryPattern(/\b\d+\s*\/\s*(\d+)\s*scu\s+of\s+(.+?)\s+to\s+([^\n.]+)/gi)
   }
+  if (!out.length) {
+    // Current UI: “Deliver Iron to Covalex Center W9I005: 0/145 SCU”
+    const modern =
+      /del[il1]ver\s+([A-Za-z][A-Za-z0-9'’ -]{1,40}?)\s+to\s+(.+?)(?:\s*[:：]\s*|\s+)(?:\d+\s*\/\s*)?(\d+)\s*scu/gi
+    modern.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = modern.exec(text)) !== null) {
+      if (seen.has(m.index)) continue
+      const totalScu = Number(m[3])
+      if (!(totalScu > 0 && totalScu <= 5000)) continue
+      seen.add(m.index)
+      out.push({
+        totalScu,
+        commodity: m[1].trim(),
+        dropRaw: m[2].replace(/\s+above\b.*/i, '').replace(/[:：]\s*$/, '').trim(),
+        index: m.index,
+      })
+    }
+  }
 
   out.sort((a, b) => a.index - b.index)
   return out
 }
 
 /** First deliver line — contract total / commodity / drop when only one leg. */
+export type ConstructionLeg = {
+  commodity: string
+  totalScu: number
+  dropRaw: string
+  pickupRaw?: string
+  index: number
+}
+
+/** Pair each modern Deliver line with the Collect that follows it. */
+export function parseConstructionLegs(objText: string): ConstructionLeg[] {
+  const text = unwrapObjectiveText(normalizeDeliverText(objText))
+  const delivers = parseAllDeliverLines(text).filter((d) =>
+    /del[il1]ver\s+[A-Za-z]/i.test(text.slice(d.index, d.index + 24)),
+  )
+  if (!delivers.length) return []
+
+  const collects: { commodity: string; pickupRaw: string; index: number }[] = []
+  const collectRe =
+    /col+ect\s+([A-Za-z][A-Za-z0-9'’ -]{1,40}?)\s+from\s+([^\n.]+)/gi
+  let m: RegExpExecArray | null
+  while ((m = collectRe.exec(text)) !== null) {
+    collects.push({
+      commodity: m[1].trim(),
+      pickupRaw: m[2].replace(/\s+above\b.*/i, '').trim(),
+      index: m.index,
+    })
+  }
+
+  return delivers.map((d) => {
+    const nextDeliver = delivers.find((other) => other.index > d.index)?.index ?? text.length
+    const pickup = collects.find(
+      (c) =>
+        c.index > d.index &&
+        c.index < nextDeliver &&
+        c.commodity.toLowerCase() === d.commodity.toLowerCase(),
+    ) ?? collects.find((c) => c.index > d.index && c.index < nextDeliver)
+    return {
+      commodity: d.commodity,
+      totalScu: d.totalScu,
+      dropRaw: d.dropRaw,
+      pickupRaw: pickup?.pickupRaw,
+      index: d.index,
+    }
+  })
+}
+
+export function parseConstructionTitle(raw: string): string | undefined {
+  const m = raw.replace(/\r/g, '\n').match(
+    /\b((?:Small|Medium|Large)\s+Multi-Delivery(?:\s+Construction)?\s+Run)\b/i,
+  )
+  return m?.[1]?.replace(/\s+/g, ' ').trim()
+}
+
 export function parseDeliverTotalScu(objText: string): {
   totalScu: number
   commodity: string
@@ -447,6 +524,8 @@ export function collectCrateSizes(
       `containers?\\s+(?:of\\s+)?(?:up\\s+to\\s+)?(?<!\\d)${sizeToken}\\s*scu\\s+or\\s+smaller`,
       'gi',
     ),
+    new RegExp(`(?:fit|need).{0,40}?(?<!\\d)${sizeToken}\\s*scu\\s+cargo`, 'gi'),
+    new RegExp(`max(?:imum)?\\s+container\\s+size[:\\s]*(?<!\\d)${sizeToken}\\s*scu`, 'gi'),
   ]
   const loose = [
     new RegExp(`(?:up\\s+to|no\\s+larger\\s+than)\\s+(?<!\\d)${sizeToken}\\s*scu`, 'gi'),
