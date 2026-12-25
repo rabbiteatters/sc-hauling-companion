@@ -300,29 +300,29 @@
 
 @media (min-width: 900px) {
   .shell {
-    grid-template-columns: minmax(300px, 400px) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .workspace-switch {
-    display: none;
+    display: grid;
   }
 
   .column-kicker {
-    display: block;
-  }
-
-  .shell .plan-column,
-  .shell .route-column {
-    display: flex;
+    display: none;
   }
 
   .route-column {
-    position: sticky;
-    top: 0.75rem;
+    position: static;
   }
 
   .route-panel {
     min-width: 0;
+  }
+
+  .plan-map .map-stage,
+  .route-map .map-stage {
+    height: min(68vh, 620px);
+    min-height: 320px;
   }
 }
 

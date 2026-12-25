@@ -1239,10 +1239,10 @@ export default function App() {
     const groups = snap.route ? groupRouteByLocation(snap.route.stops) : []
     saveRouteSession({
       route: snap.route,
-      done: fullyDoneGroupIndexes(
+      done: [...fullyDoneGroupIndexes(
         groups,
         new Set(snap.doneActions),
-      ),
+      )],
       actions: snap.doneActions,
       step: snap.routeStep,
     })
@@ -1621,7 +1621,7 @@ export default function App() {
         nameIsUid: !isValidViewCode(code),
         nameVerified: selfVerified,
         isHost: selfIsLiveHost,
-        access: selfIsLiveHost || publicEditGranted ? 'edit' : 'view',
+        access: (selfIsLiveHost || publicEditGranted ? 'edit' : 'view') as MemberAccess,
         updated: Date.now(),
       },
       ...liveMembers.filter((m) => m.id !== pageUid),
