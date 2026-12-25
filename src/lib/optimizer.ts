@@ -7,7 +7,18 @@
 import { legacyMissionToObjectives, missionTotalScu } from './objectives'
 import { buildDropoffs, buildStops, DEFAULT_MAX_UNIT_SCU } from './spread'
 import { groupRouteByLocation } from './routeGroups'
-import { distanceBetween, getLocation, resolveStoredLocation } from '../store/catalog'
+import {
+  claimMissionCustomStops,
+  placeMissionStops,
+  scopeMissionCustomStops,
+} from './missionPlaces'
+import {
+  distanceBetween,
+  getLocation,
+  isCustomLocationId,
+  resolveStoredLocation,
+  scopedCustomId,
+} from '../store/catalog'
 import type {
   Mission,
   MissionObjective,
@@ -55,24 +66,57 @@ export function formatHoldCapacity(capacityScu: number): string {
 export function repairMissionLocations(missions: Mission[]): Mission[] {
   let changed = false
   const mapStop = (stop: MissionStop): MissionStop => {
-    const custom = stop.locationId.startsWith('custom-')
+    const custom = isCustomLocationId(stop.locationId)
     if (!custom && getLocation(stop.locationId)) return stop
     const loc = resolveStoredLocation(stop.locationId)
     if (!loc || loc.id === stop.locationId) return stop
     changed = true
     return { ...stop, locationId: loc.id }
   }
-  const next = missions.map((m) => ({
-    ...m,
-    pickups: (m.pickups ?? []).map(mapStop),
-    dropoffs: (m.dropoffs ?? []).map(mapStop),
-    objectives: m.objectives?.map((o) => ({
-      ...o,
-      pickups: o.pickups.map(mapStop),
-      dropoffs: o.dropoffs.map(mapStop),
-    })),
-  }))
-  return changed ? next : missions
+  const claimed = new Map<string, string>()
+  const next = missions.map((m) => {
+    const mapped = {
+      ...m,
+      pickups: (m.pickups ?? []).map(mapStop),
+      dropoffs: (m.dropoffs ?? []).map(mapStop),
+      objectives: m.objectives?.map((o) => ({
+        ...o,
+        pickups: o.pickups.map(mapStop),
+        dropoffs: o.dropoffs.map(mapStop),
+      })),
+    }
+    const scoped = scopeMissionCustomStops(mapped)
+    const owned = claimMissionCustomStops(scoped, claimed)
+    if (scoped !== mapped || owned !== scoped) changed = true
+    return owned
+  })
+  const out = changed ? next : missions
+  placeMissionStops(out)
+  return out
+}
+
+/** Re-measure legs that touch a custom stop after it moved (order is kept). */
+export function refreshCustomLegs(route: OptimizedRoute, startLocationId: string): OptimizedRoute {
+  let prev = startLocationId
+  let changed = false
+  const stops = route.stops.map((stop) => {
+    const scoped = scopedCustomId(stop.locationId, stop.missionId)
+    const s = scoped === stop.locationId ? stop : { ...stop, locationId: scoped }
+    if (s !== stop) changed = true
+    const from = prev
+    prev = s.locationId
+    if (from === s.locationId) return s
+    if (!isCustomLocationId(from) && !isCustomLocationId(s.locationId)) return s
+    const a = getLocation(from)
+    const b = getLocation(s.locationId)
+    if (!a || !b) return s
+    const leg = distanceBetween(a, b)
+    if (Math.abs(leg - s.legDistance) < 1e-12) return s
+    changed = true
+    return { ...s, legDistance: leg }
+  })
+  if (!changed) return route
+  return { ...route, stops, totalDistance: stops.reduce((sum, x) => sum + x.legDistance, 0) }
 }
 
 export function optimizeRoute(
@@ -1204,6 +1248,11 @@ export function moveRouteGroup(
     totalDistance: stops.reduce((s, x) => s + x.legDistance, 0),
     peakLoad,
   }
+}
+
+/** Leg or total that depends on a stop that has not been located yet. */
+export function formatApproxDistance(gm: number, approx?: boolean): string {
+  return approx ? `≈ ${formatDistance(gm)}` : formatDistance(gm)
 }
 
 export function formatDistance(gm: number): string {

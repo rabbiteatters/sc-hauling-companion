@@ -168,6 +168,8 @@ const F_SHIP_NAME = 4
 const F_DONE = 8
 const F_STEP = 16
 const F_SHIP_NUM = 32
+const F_PLACES = 64
+const KM_STEPS = 100
 
 const M_DISABLED = 1
 const M_DEMO = 2
@@ -280,6 +282,12 @@ function packBinary(snapshot: ShareSnapshot): Uint8Array {
   if (done.length) flags |= F_DONE
   if (step > 0) flags |= F_STEP
   if (shipNum) flags |= F_SHIP_NUM
+  const places = snapshot.missions.flatMap((m, index) =>
+    Object.entries(m.places ?? {})
+      .filter(([, p]) => p.readings.length > 0)
+      .map(([id, p]) => ({ index, id, readings: p.readings })),
+  )
+  if (places.length) flags |= F_PLACES
 
   const hasLoadNote = snapshot.missions.some((m) =>
     missionObjectives(m).some((o) => Boolean(o.loadNote?.trim())),
@@ -358,6 +366,18 @@ function packBinary(snapshot: ShareSnapshot): Uint8Array {
     for (const n of done) w.vu(n)
   }
   if (step > 0) w.vu(step)
+  if (places.length) {
+    w.vu(places.length)
+    for (const p of places) {
+      w.vu(p.index)
+      w.loc(p.id)
+      w.vu(p.readings.length)
+      for (const reading of p.readings) {
+        w.loc(reading.fromId)
+        w.vu(Math.round(reading.km * KM_STEPS))
+      }
+    }
+  }
   return w.toUint8Array()
 }
 
@@ -386,6 +406,19 @@ function unpackBinary(bytes: Uint8Array): unknown {
     for (let i = 0; i < count; i++) done.push(r.vu())
   }
   const step = flags & F_STEP ? r.vu() : 0
+  if (flags & F_PLACES) {
+    const count = r.vu()
+    if (count > 200) throw new Error('places')
+    for (let i = 0; i < count; i++) {
+      const mission = missions[r.vu()] as { places?: Record<string, { readings: unknown[] }> } | undefined
+      const id = r.loc()
+      const n = r.vu()
+      if (n > 50) throw new Error('readings')
+      const readings = []
+      for (let k = 0; k < n; k++) readings.push({ fromId: r.loc(), km: r.vu() / KM_STEPS })
+      if (mission) mission.places = { ...mission.places, [id]: { readings } }
+    }
+  }
   return {
     capacityMode: custom ? 'custom' : 'ship',
     shipId,

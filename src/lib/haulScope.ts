@@ -1,10 +1,10 @@
 import type { Location } from '../types'
-import { isMoon, locationBodies, normalizeBody, planetGroup } from './bodies'
+import { isMoon, isSystemBody, locationBodies, normalizeBody, planetGroup } from './bodies'
 
 /** How far apart a haul's stops are allowed to be. */
 export type HaulScope = 'local' | 'planetary' | 'stellar' | 'interstellar'
 
-const SYSTEM_TAGS = new Set(['Stanton', 'Pyro'])
+const SYSTEM_TAGS = new Set(['Stanton', 'Pyro', 'Nyx'])
 
 export function haulScopeOf(haul: string | undefined): HaulScope {
   const scope = (haul ?? '').trim().toLowerCase()
@@ -64,6 +64,11 @@ export function retainStopsForHaul<T extends { locationId: string }>(
       kept.push(stop)
       continue
     }
+    // A campsite's body is guessed from this contract, so a city change must not drop it.
+    if (stop.locationId.startsWith('custom-')) {
+      kept.push(stop)
+      continue
+    }
     if (scope !== 'interstellar' && next.length && !next.every((a) => locationsShareScope(a, loc, scope))) {
       continue
     }
@@ -90,22 +95,27 @@ function sameBody(a: Location, b: Location): boolean {
  */
 function localKey(loc: Location): string {
   const body = normalizeBody(loc.body)
-  const grouped = planetGroup(body)
-  if (grouped !== 'Stanton' && grouped !== 'Pyro') return body.toLowerCase()
-  const worlds = planetTags(loc)
+  if (!isSystemBody(body) && !isSystemBody(planetGroup(body))) return body.toLowerCase()
+  const worlds = planetWorlds(loc)
   const planets = worlds.filter((tag) => !isMoon(tag))
   if (planets.length) return planets[0].toLowerCase()
   if (worlds.length) return worlds[0].toLowerCase()
-  return (loc.system || body).toLowerCase()
+  return (loc.id || loc.system || body).toLowerCase()
 }
 
 function samePlanet(a: Location, b: Location): boolean {
-  const pa = planetTags(a)
-  const pb = planetTags(b)
+  const pa = planetWorlds(a)
+  const pb = planetWorlds(b)
   if (pa.length && pb.length) return pa.some((tag) => pb.includes(tag))
-  return sameSystem(a, b)
+  // A surface world and an orbital/system stop are not the same planet.
+  if (pa.length || pb.length) return false
+  return sameBody(a, b)
 }
 
 function planetTags(loc: Location): string[] {
-  return locationBodies(loc).filter((tag) => !SYSTEM_TAGS.has(tag))
+  return locationBodies(loc).filter((tag) => !SYSTEM_TAGS.has(tag) && !isSystemBody(tag))
+}
+
+function planetWorlds(loc: Location): string[] {
+  return planetTags(loc)
 }

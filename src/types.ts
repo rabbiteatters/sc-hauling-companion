@@ -17,6 +17,8 @@ export interface Location {
    * True only when UEX reports a loading dock at this place.
    */
   hasExteriorElevator?: boolean
+  /** Custom stop whose position is only a guess near its mission's other stops. */
+  unplaced?: boolean
 }
 
 export interface Ship {
@@ -109,6 +111,22 @@ export interface Mission {
   source: 'manual' | 'ocr' | 'demo'
   /** When false, listed but skipped by routing. Default true. */
   enabled?: boolean
+  /** Distance readings that locate this contract's custom stops, by stop id. */
+  places?: Record<string, MissionPlace>
+}
+
+/** In-game marker distance to an unknown stop, read while at a known one. */
+export interface PlaceReading {
+  fromId: string
+  km: number
+}
+
+/**
+ * Campsites and similar stops spawn somewhere new for every contract, so their
+ * position lives on the mission rather than in the location catalog.
+ */
+export interface MissionPlace {
+  readings: PlaceReading[]
 }
 
 /** Normalized OCR crop rectangles (fractions of image width/height). */
@@ -152,6 +170,8 @@ export interface RouteLocationGroup {
   locationName: string
   trip: number
   legDistance: number
+  /** Leg runs to or from a stop that has not been located yet. */
+  approx?: boolean
   actions: RouteStop[]
   totalLoad: number
   totalDrop: number

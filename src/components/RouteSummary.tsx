@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { formatAuec, formatDistance, formatHoldCapacity } from '../lib/optimizer'
+import { formatAuec, formatApproxDistance, formatDistance, formatHoldCapacity } from '../lib/optimizer'
 import {
   actionMarkKey,
   completedMissionIds,
   enrichStopsWithBoxes,
   followingDoneIndices,
   groupRouteByLocation,
+  labelCustomGroupNames,
   leadingDoneCount,
 } from '../lib/routeGroups'
 import {
@@ -48,6 +49,8 @@ interface Props {
   readOnly?: boolean
   /** Loads, unloads, and remaining stops can change. Missions stay fixed. */
   limited?: boolean
+  map?: ReactNode
+  locate?: ReactNode
 }
 
 export function RouteSummary({
@@ -71,10 +74,12 @@ export function RouteSummary({
   loadNotePresets = [],
   readOnly = false,
   limited = false,
+  map,
+  locate,
 }: Props) {
   const [detailsOpen, setDetailsOpen] = useState(false)
   const enriched = enrichStopsWithBoxes(route, missions)
-  const groups = groupRouteByLocation(enriched.stops)
+  const groups = labelCustomGroupNames(groupRouteByLocation(enriched.stops), missions)
   const codeFor = (missionId: string) =>
     missions.find((m) => m.id === missionId)?.code ?? ''
 
@@ -347,7 +352,7 @@ export function RouteSummary({
                   </div>
                   <strong>{nextGroup?.locationName ?? (groups.length ? 'Done' : '—')}</strong>
                   {nextGroup && nextGroup.legDistance > 0 && (
-                    <p className="route-step-sub">leg {formatDistance(nextGroup.legDistance)}</p>
+                    <p className="route-step-sub">leg {formatApproxDistance(nextGroup.legDistance, nextGroup.approx)}</p>
                   )}
                   {nextGroup && nextGroup.actions.length > 0 && (
                     <ul className="route-step-next-cargo">
@@ -385,7 +390,7 @@ export function RouteSummary({
                       {stopsLeft} stop{stopsLeft === 1 ? '' : 's'}
                     </strong>
                   </span>
-                  <strong>{formatDistance(stepStats.remainingDistance)}</strong>
+                  <strong>{formatApproxDistance(stepStats.remainingDistance, groups.slice(safeStep + 1).some((g) => g.approx))}</strong>
                 </div>
                 {stopsLeft > 0 && (
                   <ul className="route-step-remain">
@@ -393,7 +398,7 @@ export function RouteSummary({
                       <li key={`${g.locationId}-${safeStep + 1 + i}`}>
                         <span>{g.locationName}</span>
                         <span>
-                          {g.legDistance > 0 ? formatDistance(g.legDistance) : '—'}
+                          {g.legDistance > 0 ? formatApproxDistance(g.legDistance, g.approx) : '—'}
                         </span>
                       </li>
                     ))}
@@ -413,6 +418,8 @@ export function RouteSummary({
           </div>
         )}
       </div>
+
+      {map}
 
       <div className={`route-details${detailsOpen ? '' : ' collapsed'}`}>
         <div
@@ -542,7 +549,7 @@ export function RouteSummary({
                   {g.totalLoad > 0 ? `Load ${g.totalLoad} SCU` : ''}
                   {g.totalLoad > 0 && g.totalDrop > 0 ? ' · ' : ''}
                   {g.totalDrop > 0 ? `Drop ${g.totalDrop} SCU` : ''}
-                  {g.legDistance > 0 ? ` · leg ${formatDistance(g.legDistance)}` : ''}
+                  {g.legDistance > 0 ? ` · leg ${formatApproxDistance(g.legDistance, g.approx)}` : ''}
                   {' · '}
                   {g.actions.length} action{g.actions.length === 1 ? '' : 's'}
                 </p>
@@ -667,6 +674,7 @@ export function RouteSummary({
           </>
         )}
       </div>
+      {locate}
     </>
   )
 }

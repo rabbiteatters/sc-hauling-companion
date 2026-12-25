@@ -41,7 +41,6 @@ function versionJsonPlugin(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  // Project site: https://<user>.github.io/sc-hauling-companion/
   base: '/sc-hauling-companion/',
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
@@ -55,6 +54,13 @@ export default defineConfig({
         target: 'https://scmdb.net',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/scmdb-data/, '/data'),
+      },
+      // RSI citizen dossiers for Your-name short-bio verification
+      '/rsi-citizen': {
+        target: 'https://robertsspaceindustries.com',
+        changeOrigin: true,
+        secure: true,
+        rewrite: (path) => path.replace(/^\/rsi-citizen/, ''),
       },
     },
   },

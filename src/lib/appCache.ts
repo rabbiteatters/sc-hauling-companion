@@ -186,6 +186,7 @@ function sanitizeMission(raw: unknown): Mission | null {
 
   const pickups = sanitizeStops(m.pickups, true)
   const dropoffs = sanitizeStops(m.dropoffs, false)
+  const places = sanitizePlaces(m.places)
 
   const objectives = legacyMissionToObjectives({
     commodity: typeof m.commodity === 'string' ? m.commodity : undefined,
@@ -224,7 +225,27 @@ function sanitizeMission(raw: unknown): Mission | null {
         ? m.source
         : 'manual',
     ...(m.enabled === false ? { enabled: false as const } : {}),
+    ...(places ? { places } : {}),
   })
+}
+
+function sanitizePlaces(raw: unknown): Mission['places'] | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const out: NonNullable<Mission['places']> = {}
+  for (const [id, place] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id || !place || typeof place !== 'object') continue
+    const readingsRaw = (place as { readings?: unknown }).readings
+    if (!Array.isArray(readingsRaw)) continue
+    const readings = readingsRaw.flatMap((row) => {
+      if (!row || typeof row !== 'object') return []
+      const fromId = String((row as { fromId?: unknown }).fromId ?? '')
+      const km = Number((row as { km?: unknown }).km)
+      if (!fromId || !Number.isFinite(km) || km < 0) return []
+      return [{ fromId, km }]
+    })
+    if (readings.length) out[id] = { readings }
+  }
+  return Object.keys(out).length ? out : undefined
 }
 
 function sanitizeDraft(raw: unknown): DraftCache {

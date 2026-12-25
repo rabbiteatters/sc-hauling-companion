@@ -23,6 +23,7 @@ function matchScore(name: string, q: string): number {
 function bodyCategory(loc: Location): string {
   const body = loc.body || 'Unknown'
   if (loc.system === 'pyro') return `Pyro · ${body}`
+  if (loc.system === 'nyx') return `Nyx · ${body}`
   if (loc.system === 'stanton') return body
   if (loc.system) return `${loc.system} · ${body}`
   return body

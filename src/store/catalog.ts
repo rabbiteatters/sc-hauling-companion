@@ -92,7 +92,8 @@ export function getLocation(id: string): Location | undefined {
 export function resolveStoredLocation(id: string): Location | undefined {
   const known = getLocation(id)
   if (known && !known.id.startsWith('custom-')) return known
-  const words = id
+  const parsed = parseCustomLocationId(id)
+  const words = parsed.base
     .replace(/^custom-/, '')
     .replace(/-/g, ' ')
     .replace(/\bat the$/, '')
@@ -103,7 +104,88 @@ export function resolveStoredLocation(id: string): Location | undefined {
   if (hit && !hit.id.startsWith('custom-')) return hit
   if (known) return known
   if (!words) return undefined
-  return ensureLocation(words)
+  if (!parsed.scope && parsed.instance <= 1) return ensureLocation(words)
+  const guess = ensureLocation(words)
+  const shortName = parsed.instance > 1 ? `${guess.name} ${parsed.instance}` : guess.shortName
+  const scoped: Location = { ...guess, id, shortName, aliases: [words], unplaced: true }
+  customLocations.set(id, scoped)
+  return scoped
+}
+
+/** Joins a custom stop id to the mission that owns it: custom-campsite~1a2b3c. */
+export const CUSTOM_SCOPE_SEP = '~'
+
+/** Second and later same-named stops on one contract: custom-campsite~n2. */
+const CUSTOM_INSTANCE_RE = /^n(\d+)$/
+
+export function isCustomLocationId(id: string): boolean {
+  return id.startsWith('custom-')
+}
+
+export function parseCustomLocationId(id: string): { base: string; instance: number; scope: string } {
+  const [base = id, ...parts] = id.split(CUSTOM_SCOPE_SEP)
+  let instance = 1
+  let scope = ''
+  for (const part of parts) {
+    const match = CUSTOM_INSTANCE_RE.exec(part)
+    if (match) instance = Math.max(1, Number(match[1]) || 1)
+    else if (part) scope = part
+  }
+  return { base, instance, scope }
+}
+
+function formatCustomLocationId(base: string, instance: number, scope?: string): string {
+  const inst = instance > 1 ? `${CUSTOM_SCOPE_SEP}n${instance}` : ''
+  const own = scope ? `${CUSTOM_SCOPE_SEP}${scope}` : ''
+  return `${base}${inst}${own}`
+}
+
+function customScopeTag(missionId: string): string {
+  return missionId.replace(/[^a-z0-9]/gi, '').slice(-6).toLowerCase() || 'm'
+}
+
+/** Custom stop id unique to one mission, e.g. two contracts' different campsites. */
+export function scopedCustomId(id: string, missionId: string): string {
+  if (!isCustomLocationId(id)) return id
+  const parsed = parseCustomLocationId(id)
+  if (parsed.scope) return id
+  return formatCustomLocationId(parsed.base, parsed.instance, customScopeTag(missionId))
+}
+
+/** Give this mission its own custom stop id when another mission already owns `id`. */
+export function rescopeCustomId(id: string, missionId: string, taken: ReadonlySet<string>): string {
+  const parsed = parseCustomLocationId(id)
+  const tag = customScopeTag(missionId)
+  let next = formatCustomLocationId(parsed.base, parsed.instance, tag)
+  if (!taken.has(next)) return next
+  const full = missionId.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'm'
+  next = formatCustomLocationId(parsed.base, parsed.instance, full)
+  let n = 2
+  while (taken.has(next)) next = formatCustomLocationId(parsed.base, parsed.instance, `${full}${n++}`)
+  return next
+}
+
+/**
+ * Move a custom stop. Routing reads positions synchronously, so this does not
+ * notify subscribers; callers re-render from their own state change.
+ */
+export function placeCustomLocation(
+  id: string,
+  at: Pick<Location, 'x' | 'y' | 'z' | 'system' | 'body'>,
+  unplaced: boolean,
+): Location | undefined {
+  const known = customLocations.get(id) ?? resolveStoredLocation(id)
+  if (!known || known.id !== id || !isCustomLocationId(id)) return undefined
+  const next: Location = { ...known, ...at, unplaced }
+  customLocations.set(id, next)
+  return next
+}
+
+/** Picker label for a custom stop, including the contract that owns it. */
+export function nameCustomLocation(id: string, shortName: string): void {
+  const known = customLocations.get(id) ?? resolveStoredLocation(id)
+  if (!known || known.id !== id || !isCustomLocationId(id) || known.shortName === shortName) return
+  customLocations.set(id, { ...known, shortName })
 }
 
 export function locationLabel(id: string): string {
@@ -531,9 +613,11 @@ export function locationsByBody(): Record<string, Location[]> {
     const key =
       loc.system === 'pyro'
         ? `Pyro · ${loc.body}`
-        : loc.system === 'stanton'
-          ? loc.body
-          : `${loc.system} · ${loc.body}`
+        : loc.system === 'nyx'
+          ? `Nyx · ${loc.body}`
+          : loc.system === 'stanton'
+            ? loc.body
+            : `${loc.system} · ${loc.body}`
     ;(map[key] ??= []).push(loc)
   }
   return map

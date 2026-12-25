@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -13,17 +15,8 @@ import {
   type OcrBatchItem,
 } from './components/MissionModal'
 import { RouteSummary } from './components/RouteSummary'
-
-function LockIcon() {
-  return (
-    <svg className="lock-icon" viewBox="0 0 24 24" width="12" height="12" aria-hidden>
-      <path
-        fill="currentColor"
-        d="M7 10V7a5 5 0 0 1 10 0v3h1a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h1zm2 0h6V7a3 3 0 0 0-6 0v3z"
-      />
-    </svg>
-  )
-}
+import { MissingPositions, RouteMap } from './components/RouteMap'
+import { PanelErrorBoundary } from './components/PanelErrorBoundary'
 import { FieldClearButton } from './components/FieldClearButton'
 import { ShipPicker } from './components/ShipPicker'
 import { StartLocationPicker } from './components/StartLocationPicker'
@@ -60,19 +53,59 @@ import {
 } from './lib/share'
 import {
   claimLiveRoom,
+  clearLiveOrigin,
   editShareUrl,
+  getMemberAccessMap,
   isLiveOrigin,
+  isValidViewCode,
   liveAccessFromHash,
+  isValidPlayerCode,
+  isPlayerLinked,
   liveClientId,
+  livePlayerId,
   liveSnapKey,
+  loadDeviceLabel,
+  loadDisplayName,
+  loadJoinViewCode,
   loadLiveRoom,
+  loadPreferredViewCode,
   markLiveOrigin,
+  normalizeDeviceLabel,
+  normalizePlayerCode,
+  normalizeViewCode,
+  partyIdentityKey,
+  probePlayerProfile,
+  probeViewHost,
+  publishPlayerProfile,
+  resetLiveClientId,
+  resetPlayerId,
   runShareUrl,
+  saveDeviceLabel,
+  saveDisplayName,
+  saveJoinViewCode,
+  savePlayerId,
+  savePreferredViewCode,
+  setLiveViewCode,
+  setMemberAccess,
+  shortClientLabel,
   startLiveLink,
+  startPlayerDevices,
   viewShareUrl,
   type LiveConnection,
+  type LiveMember,
   type LiveRole,
+  type MemberAccess,
+  type PlayerDevice,
 } from './lib/liveShare'
+import {
+  ensureRsiVerifyCode,
+  isHandleRsiVerified,
+  loadRsiVerifyState,
+  rsiAccountProfileUrl,
+  rsiCitizenUrl,
+  verifyRsiHandle,
+  type RsiVerifyState,
+} from './lib/rsiVerify'
 import { buildAutoMissionName } from './lib/haulTypes'
 import {
   createEmptyObjective,
@@ -84,7 +117,17 @@ import {
   objectivesHaveErrors,
 } from './lib/objectives'
 import { parseMissionText, readMissionImage } from './lib/ocr'
-import { formatHoldCapacity, moveRouteGroup, optimizeRoute, optimizeRouteFollowing, repairMissionLocations, resequenceRouteStops } from './lib/optimizer'
+import { formatHoldCapacity, moveRouteGroup, optimizeRoute, optimizeRouteFollowing, refreshCustomLegs, repairMissionLocations, resequenceRouteStops } from './lib/optimizer'
+import { placeMissionStops } from './lib/missionPlaces'
+import {
+  TEXT_ZOOM_MAX,
+  TEXT_ZOOM_MIN,
+  TEXT_ZOOM_STEP,
+  applyTextZoom,
+  clampTextZoom,
+  loadTextZoom,
+  saveTextZoom,
+} from './lib/textZoom'
 import {
   actionKeysForGroups,
   actionMarkKey,
@@ -92,6 +135,7 @@ import {
   fullyDoneGroupIndexes,
   followingDoneIndices,
   groupRouteByLocation,
+  labelCustomGroupNames,
   leadingDoneCount,
   remapActionMarks,
 } from './lib/routeGroups'
@@ -112,12 +156,84 @@ import {
   getLocation,
   locationLabel,
 } from './store/catalog'
-import type { HaulType, Mission, OptimizedRoute, RouteStop } from './types'
+import type { HaulType, Mission, OptimizedRoute, PlaceReading, RouteStop } from './types'
 import './App.css'
+
+const CommodityHaulPanel = lazy(() =>
+  import('./components/CommodityHaulPanel').then((m) => ({
+    default: m.CommodityHaulPanel,
+  })),
+)
+
+function LockIcon() {
+  return (
+    <svg className="lock-icon" viewBox="0 0 24 24" width="12" height="12" aria-hidden>
+      <path
+        fill="currentColor"
+        d="M7 10V7a5 5 0 0 1 10 0v3h1a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h1zm2 0h6V7a3 3 0 0 0-6 0v3z"
+      />
+    </svg>
+  )
+}
+
+type PartyMember = {
+  key: string
+  playerId: string
+  name: string
+  ids: string[]
+  nameIsUid: boolean
+  nameVerified: boolean
+  isHost: boolean
+  isYou: boolean
+  access: MemberAccess
+}
 
 const cached = loadAppCache()
 const openingShare = hashHasShare()
 const storedRoute = openingShare ? null : loadRouteSession()
+const PRE_JOIN_KEY = 'sc-hauling-pre-join'
+
+type PreJoinSnapshot = {
+  capacityMode: CapacityMode
+  shipId: string
+  customScu: number
+  startId: string
+  missions: Mission[]
+  missionsInitialized: boolean
+  route: OptimizedRoute | null
+  doneActions: string[]
+  routeStep: number
+  draftHaul: HaulType
+  draft: ReturnType<typeof loadAppCache>['draft']
+}
+
+function readPreJoinSnapshot(): PreJoinSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(PRE_JOIN_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as PreJoinSnapshot
+    if (!parsed || !Array.isArray(parsed.missions)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function writePreJoinSnapshot(snap: PreJoinSnapshot) {
+  try {
+    sessionStorage.setItem(PRE_JOIN_KEY, JSON.stringify(snap))
+  } catch {
+    // Private mode can block storage.
+  }
+}
+
+function clearPreJoinSnapshotStorage() {
+  try {
+    sessionStorage.removeItem(PRE_JOIN_KEY)
+  } catch {
+    // ignore
+  }
+}
 
 function initialDoneActions(): Set<string> {
   if (!storedRoute?.route) return new Set()
@@ -506,11 +622,39 @@ export default function App() {
   const [modalStep, setModalStep] = useState<MissionModalStep | null>(null)
   const [editingMissionId, setEditingMissionId] = useState<string | null>(null)
   const [route, setRoute] = useState<OptimizedRoute | null>(storedRoute?.route ?? null)
+  /** A campsite reading changed since the remaining route was last planned. */
+  const [placeRestDirty, setPlaceRestDirty] = useState(false)
   const [doneActions, setDoneActions] = useState<Set<string>>(initialDoneActions)
-  const routeGroups = useMemo(
-    () => (route ? groupRouteByLocation(route.stops) : []),
-    [route],
+  /** Custom stops must be positioned before anything below measures them. */
+  const placeKey = useMemo(
+    () => (catalog.locations.length ? placeMissionStops(missions) : ''),
+    [missions, catalog.locations],
   )
+  const routeGroups = useMemo(
+    () => (route ? labelCustomGroupNames(groupRouteByLocation(route.stops), missions) : []),
+    // placeKey: groups flag legs to stops that are not located yet.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [route, missions, placeKey],
+  )
+  const viewOnlyRef = useRef(false)
+  const setPlaceReadings = useCallback(
+    (missionId: string, stopId: string, readings: PlaceReading[]) => {
+      if (viewOnlyRef.current) return
+      setPlaceRestDirty(true)
+      setMissions((prev) =>
+        prev.map((m) => {
+          if (m.id !== missionId) return m
+          const { places: _old, ...rest } = m
+          const places = { ...m.places }
+          if (readings.length) places[stopId] = { readings }
+          else delete places[stopId]
+          return Object.keys(places).length ? { ...rest, places } : rest
+        }),
+      )
+    },
+    [],
+  )
+  const [textZoom, setTextZoom] = useState(loadTextZoom)
   const doneGroups = useMemo(
     () => fullyDoneGroupIndexes(routeGroups, doneActions),
     [routeGroups, doneActions],
@@ -527,7 +671,63 @@ export default function App() {
   const [shareLinks, setShareLinks] = useState<{ edit: string; run: string; view: string } | null>(
     null,
   )
-  const [copiedLink, setCopiedLink] = useState<'edit' | 'run' | 'view' | ''>('')
+  /** Haul SC command name to join (someone else). Separate from your host name. */
+  const [shareJoinCode, setShareJoinCode] = useState(() => loadJoinViewCode())
+  const [shareViewCodeError, setShareViewCodeError] = useState('')
+  /** Your name = host SC command name. */
+  const [shareDisplayName, setShareDisplayName] = useState(() => loadDisplayName())
+  const [liveMembers, setLiveMembers] = useState<LiveMember[]>([])
+  const [publicEditGranted, setPublicEditGranted] = useState(false)
+  const [copiedLink, setCopiedLink] = useState<
+    'edit' | 'run' | 'view' | 'code' | 'join' | 'name' | 'player' | 'rsi' | ''
+  >('')
+  const [hostViewEpoch, setHostViewEpoch] = useState(0)
+  const [hostBusy, setHostBusy] = useState(false)
+  const guestEditRoomIdRef = useRef<string | null>(null)
+  const preJoinSnapshotRef = useRef<PreJoinSnapshot | null>(readPreJoinSnapshot())
+  /** Per-device MQTT connection id. */
+  const [pageUid, setPageUid] = useState(() => liveClientId())
+  /** Shared connection code — link devices to count as one player. */
+  const [playerUid, setPlayerUid] = useState(() => livePlayerId())
+  const [playerLinked, setPlayerLinked] = useState(() => isPlayerLinked())
+  const [linkPlayerCode, setLinkPlayerCode] = useState('')
+  const [linkPlayerError, setLinkPlayerError] = useState('')
+  const [linkPlayerBusy, setLinkPlayerBusy] = useState(false)
+  /** Devices sharing the current connection code. */
+  const [playerDevices, setPlayerDevices] = useState<PlayerDevice[]>(() => [
+    { id: liveClientId(), updated: Date.now() },
+  ])
+  /** Share my code vs enter a code / devices — never both. Devices when already linked. */
+  const [deviceLinkMode, setDeviceLinkMode] = useState<'share' | 'link'>(() =>
+    isPlayerLinked() ? 'link' : 'share',
+  )
+  const playerDevicesHandle = useRef<{ close: () => void; refresh: () => void } | null>(
+    null,
+  )
+  const shareDisplayNameRef = useRef(shareDisplayName)
+  shareDisplayNameRef.current = shareDisplayName
+  const [deviceLabel, setDeviceLabel] = useState(() => loadDeviceLabel())
+  const deviceLabelRef = useRef(deviceLabel)
+  deviceLabelRef.current = deviceLabel
+  const [rsiVerify, setRsiVerify] = useState<RsiVerifyState | null>(() =>
+    loadRsiVerifyState(),
+  )
+  const [rsiVerifyOpen, setRsiVerifyOpen] = useState(false)
+  const [rsiVerifyBusy, setRsiVerifyBusy] = useState(false)
+  const [rsiVerifyMessage, setRsiVerifyMessage] = useState('')
+  /** Share cards — Name starts collapsed once a handle is already set. */
+  const [shareNameCollapsed, setShareNameCollapsed] = useState(
+    () => isValidViewCode(normalizeViewCode(loadDisplayName())),
+  )
+  const [shareDevicesCollapsed, setShareDevicesCollapsed] = useState(false)
+  const [shareHostingCollapsed, setShareHostingCollapsed] = useState(false)
+  const [shareJoinCollapsed, setShareJoinCollapsed] = useState(false)
+  const hasPeerDevices = playerDevices.some((d) => d.id !== pageUid)
+  /** Either side: linked code or a live peer on this connection code. */
+  const devicesConnected = playerLinked || hasPeerDevices
+  const rsiNameVerified = isHandleRsiVerified(
+    normalizeViewCode(shareDisplayName),
+  )
   const [pageHash, setPageHash] = useState(() =>
     typeof location === 'undefined' ? '' : location.hash,
   )
@@ -539,10 +739,12 @@ export default function App() {
   const runKeyRef = useRef<string | null>(null)
   const lastRemoteKey = useRef('')
   const liveSeenRemote = useRef(false)
-  const viewOnlyRef = useRef(false)
   const lockPlanRef = useRef(false)
   const [configCollapsed, setConfigCollapsed] = useState(false)
-  const [missionsCollapsed, setMissionsCollapsed] = useState(false)
+  const [haulSourceTab, setHaulSourceTab] = useState<'missions' | 'commodity'>(
+    'missions',
+  )
+  const [haulPanelCollapsed, setHaulPanelCollapsed] = useState(false)
   const [workspace, setWorkspace] = useState<'plan' | 'route'>('plan')
   const hadRouteRef = useRef(false)
   const [missionsRearrangeMode, setMissionsRearrangeMode] = useState(false)
@@ -600,11 +802,16 @@ export default function App() {
 
   function openShare() {
     const access = liveAccessFromHash(location.hash)
+    const hostName = loadDisplayName() || loadPreferredViewCode()
+    const joinCode = loadJoinViewCode()
     const stored = access && access.role !== 'view' ? loadLiveRoom() : null
     const sameRoom = stored && access && access.role !== 'view' && stored.roomId === access.roomId
-    const viewId = sameRoom ? stored.viewId : viewIdRef.current
     setCopiedLink('')
+    setShareViewCodeError('')
+    setShareDisplayName(hostName)
+    setShareJoinCode(joinCode)
     if (access?.role === 'view') {
+      setShareJoinCode(access.viewId || joinCode)
       setShareLinks({ edit: '', run: '', view: viewShareUrl(access.viewId) })
       return
     }
@@ -612,39 +819,494 @@ export default function App() {
       setShareLinks({
         edit: '',
         run: runShareUrl(access),
-        view: viewId ? viewShareUrl(viewId) : '',
+        view: hostName ? viewShareUrl(hostName) : '',
       })
       return
     }
     if (access?.role === 'edit') {
       const runKey = sameRoom ? stored.runKey : runKeyRef.current
+      const code = (sameRoom ? stored.viewId : null) || hostName
+      setShareDisplayName(code)
+      if (isValidViewCode(code)) {
+        saveDisplayName(code)
+        savePreferredViewCode(code)
+      }
       setShareLinks({
         edit: editShareUrl(access),
         run: runKey ? runShareUrl({ roomId: access.roomId, runKey }) : '',
-        view: viewId ? viewShareUrl(viewId) : '',
+        view: code ? viewShareUrl(code) : '',
       })
       return
     }
-    const room = claimLiveRoom()
-    markLiveOrigin(room.roomId)
-    const edit = editShareUrl(room)
-    if (location.hash !== new URL(edit).hash) {
-      history.replaceState(null, '', edit)
-      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    const existing = loadLiveRoom()
+    if (existing && isLiveOrigin(existing.roomId)) {
+      void startHostingShare()
+      return
     }
-    setShareLinks({
-      edit,
-      run: runShareUrl(room),
-      view: viewShareUrl(room.viewId),
-    })
+    setLiveMembers([])
+    setShareLinks({ edit: '', run: '', view: '' })
+  }
+
+  async function startHostingShare() {
+    const hostName = saveDisplayName(shareDisplayName)
+    const normalized = normalizeViewCode(hostName)
+    if (!isValidViewCode(normalized)) {
+      setShareViewCodeError(
+        'Set Your name first — it is your host SC command name (letter first, then letters, numbers, _ or -).',
+      )
+      return
+    }
+    setShareDisplayName(normalized)
+    setHostBusy(true)
+    setShareViewCodeError('')
+    try {
+      savePreferredViewCode(normalized)
+      shareDisplayNameRef.current = normalized
+      void publishPlayerProfile(normalized)
+      playerDevicesHandle.current?.refresh()
+      const room = claimLiveRoom()
+      const taken = await probeViewHost(room.viewId, { ignoreRoomId: room.roomId })
+      if (taken) {
+        setShareViewCodeError(
+          'Your name is already hosted by someone else. Change Your name to host.',
+        )
+        return
+      }
+      markLiveOrigin(room.roomId)
+      viewIdRef.current = room.viewId
+      setShareDisplayName(room.viewId)
+      const edit = editShareUrl(room)
+      setShareLinks({
+        edit,
+        run: runShareUrl(room),
+        view: viewShareUrl(room.viewId),
+      })
+      setHostViewEpoch((n) => n + 1)
+      const editHash = new URL(edit).hash
+      if (location.hash !== editHash) {
+        history.replaceState(null, '', edit)
+      }
+      setPageHash(editHash)
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+      liveHandle.current?.publish()
+    } finally {
+      setHostBusy(false)
+    }
+  }
+
+  async function applyPublicShareCode() {
+    const access = liveAccessFromHash(location.hash)
+    if (access && access.role !== 'edit') {
+      setShareViewCodeError('Only the all-edit host can set the public code.')
+      return
+    }
+    const normalized = normalizeViewCode(shareDisplayName)
+    if (!isValidViewCode(normalized)) {
+      setShareViewCodeError(
+        'Your name must be SC command-style: start with a letter, then letters, numbers, _ or - (3–48).',
+      )
+      return
+    }
+    setHostBusy(true)
+    setShareViewCodeError('')
+    try {
+      const room = claimLiveRoom()
+      const taken = await probeViewHost(normalized, { ignoreRoomId: room.roomId })
+      if (taken) {
+        setShareViewCodeError(
+          'That name is already hosted by someone else. Pick another.',
+        )
+        return
+      }
+      const next = setLiveViewCode(normalized)
+      if (!next) {
+        setShareViewCodeError('Could not save that name.')
+        return
+      }
+      saveDisplayName(next.viewId)
+      shareDisplayNameRef.current = next.viewId
+      void publishPlayerProfile(next.viewId)
+      playerDevicesHandle.current?.refresh()
+      viewIdRef.current = next.viewId
+      setShareDisplayName(next.viewId)
+      setShareLinks((current) =>
+        current
+          ? { ...current, view: viewShareUrl(next.viewId) }
+          : { edit: '', run: '', view: viewShareUrl(next.viewId) },
+      )
+      setHostViewEpoch((n) => n + 1)
+      liveHandle.current?.publish()
+    } finally {
+      setHostBusy(false)
+    }
+  }
+
+  /** Grant view/edit to every device under this connection code / party chip. */
+  function applyMemberPermission(
+    clientIds: string[],
+    access: MemberAccess,
+    playerId?: string,
+  ) {
+    const live = liveAccessFromHash(location.hash)
+    if (live && live.role !== 'edit') return
+    if (!clientIds.length && !playerId) return
+    claimLiveRoom()
+    const idSet = new Set(clientIds)
+    for (const clientId of clientIds) setMemberAccess(clientId, access)
+    if (playerId && isValidPlayerCode(playerId)) setMemberAccess(playerId, access)
+    setLiveMembers((prev) =>
+      prev.map((m) =>
+        idSet.has(m.id) || (playerId && m.playerId === playerId)
+          ? { ...m, access }
+          : m,
+      ),
+    )
     liveHandle.current?.publish()
   }
 
-  async function copyShareField(kind: 'edit' | 'run' | 'view') {
-    const url = shareLinks?.[kind]
-    if (!url) return
+  function applyLinkedDisplayName(raw: string) {
+    const next = normalizeViewCode(raw)
+    if (!isValidViewCode(next)) return false
+    if (normalizeViewCode(shareDisplayNameRef.current) === next) return true
+    const saved = saveDisplayName(next)
+    shareDisplayNameRef.current = saved
+    setShareDisplayName(saved)
+    void publishPlayerProfile(saved)
+    playerDevicesHandle.current?.refresh()
+    return true
+  }
+
+  function openRsiVerifyPopup() {
+    const handle = normalizeViewCode(shareDisplayName)
+    if (!isValidViewCode(handle)) {
+      setShareViewCodeError(
+        'Set Your name to your RSI handle first (letter first, 3–48 chars).',
+      )
+      return
+    }
+    const saved = saveDisplayName(handle)
+    shareDisplayNameRef.current = saved
+    setShareDisplayName(saved)
+    const existing = loadRsiVerifyState()
+    const state =
+      existing &&
+      existing.handle.toLowerCase() === saved.toLowerCase() &&
+      existing.code &&
+      !existing.verified
+        ? existing
+        : ensureRsiVerifyCode(saved, { fresh: true })
+    setRsiVerify(state)
+    setRsiVerifyMessage(
+      `Add ${state.code} to your RSI short bio, save on RSI, then Check bio.`,
+    )
+    setRsiVerifyOpen(true)
+  }
+
+  function refreshRsiVerifyCode() {
+    const handle = normalizeViewCode(shareDisplayName)
+    if (!isValidViewCode(handle)) return
+    const state = ensureRsiVerifyCode(handle, { fresh: true })
+    setRsiVerify(state)
+    setRsiVerifyMessage(
+      `Add ${state.code} to your RSI short bio, save on RSI, then Check bio.`,
+    )
+  }
+
+  async function checkRsiVerification() {
+    const handle = normalizeViewCode(shareDisplayName)
+    if (!isValidViewCode(handle)) {
+      setRsiVerifyMessage(
+        'Set Your name to your RSI handle first (letter first, 3–48 chars).',
+      )
+      return
+    }
+    setRsiVerifyBusy(true)
+    setRsiVerifyMessage('Checking RSI short bio…')
     try {
-      await navigator.clipboard.writeText(url)
+      const result = await verifyRsiHandle(handle, rsiVerify?.code)
+      if (result.ok) {
+        setRsiVerify(result.state)
+        setRsiVerifyMessage(`Verified ${result.state.handle} via RSI short bio.`)
+        setRsiVerifyOpen(false)
+        liveHandle.current?.publish()
+      } else {
+        setRsiVerify(loadRsiVerifyState())
+        setRsiVerifyMessage(result.error)
+      }
+    } finally {
+      setRsiVerifyBusy(false)
+    }
+  }
+
+  function closeRsiVerifyPopup() {
+    setRsiVerifyOpen(false)
+    setRsiVerifyBusy(false)
+  }
+
+  async function linkPlayerConnection() {
+    const normalized = normalizePlayerCode(linkPlayerCode)
+    if (!isValidPlayerCode(normalized)) {
+      setLinkPlayerError(
+        'Enter a connection code from another device (letters, numbers, _ or -).',
+      )
+      return
+    }
+    if (normalized === playerUid) {
+      setLinkPlayerError('That is already this device’s connection code.')
+      return
+    }
+    const saved = savePlayerId(normalized)
+    if (!saved) {
+      setLinkPlayerError('Could not save that connection code.')
+      return
+    }
+    setPlayerUid(saved)
+    setPlayerLinked(isPlayerLinked())
+    setLinkPlayerCode('')
+    setLinkPlayerError('')
+    // Same connection code on both devices; Devices tab lists their ids.
+    setDeviceLinkMode('link')
+    setLinkPlayerBusy(true)
+    try {
+      let remoteName = await probePlayerProfile(saved, { timeoutMs: 4500 })
+      if (!remoteName) {
+        remoteName = await probePlayerProfile(saved, { timeoutMs: 3500 })
+      }
+      if (remoteName) applyLinkedDisplayName(remoteName)
+    } finally {
+      setLinkPlayerBusy(false)
+    }
+    liveHandle.current?.publish()
+  }
+
+  /** Leave a linked connection code; restore this device’s own code. */
+  function disconnectPlayerLink() {
+    if (!(playerLinked || isPlayerLinked())) return
+    playerDevicesHandle.current?.close()
+    playerDevicesHandle.current = null
+    const restored = resetPlayerId()
+    setPlayerUid(restored)
+    setPlayerLinked(false)
+    setLinkPlayerCode('')
+    setLinkPlayerError('')
+    setDeviceLinkMode('share')
+    liveHandle.current?.publish()
+  }
+
+  /** New device id. If linked, also restore this device’s own connection code. */
+  function resetDeviceIdentity() {
+    playerDevicesHandle.current?.close()
+    playerDevicesHandle.current = null
+    if (playerLinked || isPlayerLinked()) {
+      setPlayerUid(resetPlayerId())
+      setPlayerLinked(false)
+    }
+    const nextClient = resetLiveClientId()
+    setPageUid(nextClient)
+    setPlayerDevices([{ id: nextClient, updated: Date.now() }])
+    setLinkPlayerCode('')
+    setLinkPlayerError('')
+    setDeviceLinkMode('share')
+    liveHandle.current?.publish()
+  }
+
+  /** True when this tab is the live host for its room. */
+  function isHostingNow() {
+    const access = liveAccessFromHash(location.hash || pageHash)
+    if (access?.role === 'edit' && isLiveOrigin(access.roomId)) return true
+    const room = loadLiveRoom()
+    return !!room && isLiveOrigin(room.roomId) && access?.role === 'edit'
+  }
+
+  /**
+   * Stop hosting: release the SC name lock, drop the edit link, open join form.
+   * Close the socket while still marked origin so the host claim clears.
+   */
+  function stopHostingShare() {
+    if (!isHostingNow()) return
+    liveHandle.current?.close()
+    liveHandle.current = null
+    clearLiveOrigin()
+    setLiveMembers([])
+    setPublicEditGranted(false)
+    guestEditRoomIdRef.current = null
+    setLiveConn('offline')
+    setShareDisplayName(loadDisplayName() || loadPreferredViewCode())
+    setShareJoinCode(loadJoinViewCode())
+    setShareViewCodeError('')
+    setShareLinks({ edit: '', run: '', view: '' })
+    if (location.hash) {
+      history.replaceState(null, '', `${location.pathname}${location.search}`)
+    }
+    setPageHash('')
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+  }
+
+  /** Remember local haul/config before host data overwrites it. */
+  function capturePreJoinSnapshot() {
+    if (preJoinSnapshotRef.current) return
+    const existing = readPreJoinSnapshot()
+    if (existing) {
+      preJoinSnapshotRef.current = existing
+      return
+    }
+    const snap: PreJoinSnapshot = {
+      capacityMode,
+      shipId,
+      customScu,
+      startId,
+      missions: JSON.parse(JSON.stringify(missions)) as Mission[],
+      missionsInitialized,
+      route: route
+        ? (JSON.parse(JSON.stringify(route)) as OptimizedRoute)
+        : null,
+      doneActions: [...doneActions],
+      routeStep,
+      draftHaul,
+      draft: JSON.parse(JSON.stringify(draft)) as PreJoinSnapshot['draft'],
+    }
+    preJoinSnapshotRef.current = snap
+    writePreJoinSnapshot(snap)
+  }
+
+  /** Put back the haul/config from before this join. */
+  function restorePreJoinSnapshot() {
+    const snap = preJoinSnapshotRef.current ?? readPreJoinSnapshot()
+    preJoinSnapshotRef.current = null
+    clearPreJoinSnapshotStorage()
+    shareNeedsRoute.current = false
+    shareShipFallback.current = null
+    setUndoStack([])
+    setRedoStack([])
+    setRestHere(null)
+    if (!snap) {
+      setMissions([])
+      setMissionsInitialized(false)
+      demoIndexRef.current = 0
+      clearPlannedRoute()
+      saveAppCache({
+        capacityMode,
+        shipId,
+        customScu,
+        startId,
+        draftHaul,
+        draft,
+        missions: [],
+        missionsInitialized: false,
+      })
+      saveRouteSession({ route: null, done: [], actions: [], step: 0 })
+      return
+    }
+    setCapacityMode(snap.capacityMode)
+    setShipId(snap.shipId)
+    setCustomScu(snap.customScu)
+    setStartId(snap.startId)
+    setMissions(snap.missions)
+    setMissionsInitialized(snap.missionsInitialized)
+    demoIndexRef.current = snap.missions.filter((m) => m.source === 'demo').length
+    setDraftHaul(snap.draftHaul)
+    setDraft(snap.draft)
+    setRoute(snap.route)
+    setDoneActions(new Set(snap.doneActions))
+    setRouteRearrange(false)
+    setRouteStep(snap.routeStep)
+    saveAppCache({
+      capacityMode: snap.capacityMode,
+      shipId: snap.shipId,
+      customScu: snap.customScu,
+      startId: snap.startId,
+      draftHaul: snap.draftHaul,
+      draft: snap.draft,
+      missions: snap.missions,
+      missionsInitialized: snap.missionsInitialized,
+    })
+    const groups = snap.route ? groupRouteByLocation(snap.route.stops) : []
+    saveRouteSession({
+      route: snap.route,
+      done: fullyDoneGroupIndexes(
+        groups,
+        new Set(snap.doneActions),
+      ),
+      actions: snap.doneActions,
+      step: snap.routeStep,
+    })
+  }
+
+  /** Join someone else’s haul by their SC command name. Your name stays separate. */
+  function joinWithPublicCode() {
+    const normalized = normalizeViewCode(shareJoinCode)
+    if (!isValidViewCode(normalized)) {
+      setShareViewCodeError(
+        'Enter their SC command name to join: letter first, then letters, numbers, _ or - (3–48).',
+      )
+      return
+    }
+    if (isHostingNow()) {
+      liveHandle.current?.close()
+      liveHandle.current = null
+      clearLiveOrigin()
+      setLiveMembers([])
+      setPublicEditGranted(false)
+      guestEditRoomIdRef.current = null
+    }
+    capturePreJoinSnapshot()
+    saveJoinViewCode(normalized)
+    setShareDisplayName(saveDisplayName(shareDisplayName))
+    setShareViewCodeError('')
+    setShareJoinCode(normalized)
+    guestEditRoomIdRef.current = null
+    setPublicEditGranted(false)
+    const next = viewShareUrl(normalized)
+    const hash = new URL(next).hash
+    // Keep modal open on the joined state; set pageHash so live connect is reliable.
+    setShareLinks({ edit: '', run: '', view: next })
+    if (location.hash !== hash) {
+      history.replaceState(null, '', next)
+    }
+    setPageHash(hash)
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+  }
+
+  /** Drop the live join (or run) link — clear presence and return to local editing. */
+  function leaveLiveShare() {
+    if (isHostingNow()) {
+      stopHostingShare()
+      return
+    }
+    const access = liveAccessFromHash(location.hash || pageHash)
+    const wasViewer = access?.role === 'view' || access?.role === 'run'
+    guestEditRoomIdRef.current = null
+    setPublicEditGranted(false)
+    setLiveMembers([])
+    liveHandle.current?.close()
+    liveHandle.current = null
+    setLiveConn('offline')
+    setShareDisplayName(loadDisplayName() || loadPreferredViewCode())
+    setShareJoinCode(loadJoinViewCode())
+    setShareViewCodeError('')
+    setShareLinks({ edit: '', run: '', view: '' })
+    if (wasViewer) restorePreJoinSnapshot()
+    if (location.hash) {
+      history.replaceState(null, '', `${location.pathname}${location.search}`)
+    }
+    setPageHash('')
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+  }
+
+  async function copyShareField(
+    kind: 'edit' | 'run' | 'view' | 'code' | 'join' | 'name' | 'player',
+  ) {
+    const text =
+      kind === 'player'
+        ? playerUid
+        : kind === 'code' || kind === 'name'
+          ? normalizeViewCode(shareDisplayName) || shareDisplayName.trim()
+          : kind === 'join'
+            ? normalizeViewCode(shareJoinCode) || shareJoinCode.trim()
+            : shareLinks?.[kind]
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(text)
       setCopiedLink(kind)
     } catch {
       setCopiedLink('')
@@ -753,7 +1415,7 @@ export default function App() {
   )
 
   useLayoutEffect(() => {
-    if (missionsCollapsed) {
+    if (haulPanelCollapsed || haulSourceTab !== 'missions') {
       setMissionActionText(false)
       return
     }
@@ -768,7 +1430,12 @@ export default function App() {
     ro.observe(probe)
     recomputeMissionListChrome()
     return () => ro.disconnect()
-  }, [missions.length, missionsCollapsed, recomputeMissionListChrome])
+  }, [
+    missions.length,
+    haulPanelCollapsed,
+    haulSourceTab,
+    recomputeMissionListChrome,
+  ])
 
   // Persist all selectable choices, plus the planned route so a shared link
   // still matches after the hash is cleared.
@@ -856,22 +1523,28 @@ export default function App() {
     setRouteRearrange(false)
     setRouteStep(snap.step)
     setRestHere(null)
-    saveAppCache({
-      capacityMode,
-      shipId,
-      customScu,
-      startId: snap.startId,
-      draftHaul: cached.draftHaul,
-      draft: cached.draft,
-      missions: snap.missions,
-      missionsInitialized: true,
-    })
-    saveRouteSession({
-      route: snap.route,
-      done: snap.done,
-      actions: [...sharedMarks],
-      step: snap.step,
-    })
+    // Don't overwrite local cache while following a host — pre-join snapshot owns it.
+    const live = liveAccessFromHash(
+      typeof location !== 'undefined' ? location.hash : pageHash,
+    )
+    if (live?.role === 'edit') {
+      saveAppCache({
+        capacityMode,
+        shipId,
+        customScu,
+        startId: snap.startId,
+        draftHaul: cached.draftHaul,
+        draft: cached.draft,
+        missions: snap.missions,
+        missionsInitialized: true,
+      })
+      saveRouteSession({
+        route: snap.route,
+        done: snap.done,
+        actions: [...sharedMarks],
+        step: snap.step,
+      })
+    }
   }
 
   applyLiveRef.current = applyShareSnapshot
@@ -891,13 +1564,105 @@ export default function App() {
   }
   const liveAccess = liveAccessFromHash(pageHash)
   const liveRole: LiveRole | null = liveAccess?.role ?? null
-  const viewOnly = liveRole === 'view'
-  const lockPlan = liveRole === 'view' || liveRole === 'run'
+  /** Public join stays on #v… — edit is an in-memory grant, never a bookmarkable URL. */
+  const viewOnly = liveRole === 'view' && !publicEditGranted
+  const lockPlan =
+    liveRole === 'run' || (liveRole === 'view' && !publicEditGranted)
   viewOnlyRef.current = viewOnly
   lockPlanRef.current = lockPlan
   if (liveAccess?.role === 'edit' && isLiveOrigin(liveAccess.roomId)) {
     liveSeenRemote.current = true
   }
+  const selfIsLiveHost =
+    liveRole === 'edit' &&
+    liveAccess?.role === 'edit' &&
+    isLiveOrigin(liveAccess.roomId)
+  /**
+   * Party = unique connection codes (linked devices = one user).
+   * Falls back to SC name when a peer has no playerId yet.
+   */
+  const partyMembers = useMemo(() => {
+    if (!liveRole) return [] as PartyMember[]
+    const haulViewId =
+      liveAccess?.role === 'view'
+        ? liveAccess.viewId
+        : liveAccess?.role === 'edit'
+          ? loadLiveRoom()?.viewId ||
+            viewIdRef.current ||
+            normalizeViewCode(shareDisplayName) ||
+            ''
+          : ''
+    const rawName = (shareDisplayName || loadDisplayName()).trim()
+    const code = normalizeViewCode(rawName)
+    const selfName = isValidViewCode(code) ? code : shortClientLabel(pageUid)
+    const selfVerified =
+      isValidViewCode(code) && isHandleRsiVerified(code)
+    const rows: LiveMember[] = [
+      {
+        id: pageUid,
+        playerId: playerUid,
+        name: selfName,
+        nameIsUid: !isValidViewCode(code),
+        nameVerified: selfVerified,
+        isHost: selfIsLiveHost,
+        access: selfIsLiveHost || publicEditGranted ? 'edit' : 'view',
+        updated: Date.now(),
+      },
+      ...liveMembers.filter((m) => m.id !== pageUid),
+    ].map((m) => ({
+      ...m,
+      playerId: m.playerId || m.id,
+      nameVerified: !!m.nameVerified && !m.nameIsUid,
+      isHost:
+        m.isHost ||
+        (selfIsLiveHost && m.id === pageUid) ||
+        (!!haulViewId && normalizeViewCode(m.name) === haulViewId),
+    }))
+
+    const byKey = new Map<string, PartyMember>()
+    for (const m of rows) {
+      const key = m.playerId || partyIdentityKey(m.name) || m.id
+      const existing = byKey.get(key)
+      if (existing) {
+        if (!existing.ids.includes(m.id)) existing.ids.push(m.id)
+        existing.isHost = existing.isHost || m.isHost
+        existing.isYou = existing.isYou || m.id === pageUid || m.playerId === playerUid
+        existing.nameVerified = existing.nameVerified || !!m.nameVerified
+        if (m.access === 'edit') existing.access = 'edit'
+        if (!m.nameIsUid) {
+          existing.name = m.name
+          existing.nameIsUid = false
+        }
+      } else {
+        byKey.set(key, {
+          key,
+          playerId: m.playerId || m.id,
+          name: m.name,
+          ids: [m.id],
+          nameIsUid: m.nameIsUid,
+          nameVerified: !!m.nameVerified,
+          isHost: m.isHost,
+          isYou: m.id === pageUid || m.playerId === playerUid,
+          access: m.access,
+        })
+      }
+    }
+    return [...byKey.values()].sort((a, b) => {
+      if (a.isHost !== b.isHost) return a.isHost ? -1 : 1
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    })
+  }, [
+    liveRole,
+    liveAccess,
+    liveMembers,
+    pageUid,
+    playerUid,
+    shareDisplayName,
+    publicEditGranted,
+    selfIsLiveHost,
+    rsiVerify,
+  ])
+  const partyCount = partyMembers.length
 
   useEffect(() => {
     let generation = 0
@@ -927,10 +1692,62 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // Publish Your name under this connection code so a linking device can adopt it.
+  useEffect(() => {
+    const name = normalizeViewCode(loadDisplayName())
+    if (isValidViewCode(name)) void publishPlayerProfile(name)
+  }, [])
+
+  // Announce this device under the active connection code; list siblings.
+  useEffect(() => {
+    playerDevicesHandle.current?.close()
+    playerDevicesHandle.current = startPlayerDevices({
+      playerId: playerUid,
+      clientId: pageUid,
+      getDisplayName: () => {
+        const n = normalizeViewCode(
+          shareDisplayNameRef.current || loadDisplayName(),
+        )
+        return isValidViewCode(n) ? n : ''
+      },
+      getDeviceLabel: () => normalizeDeviceLabel(deviceLabelRef.current),
+      onDevices: (devices) => {
+        setPlayerDevices(devices)
+        const peers = devices.filter((d) => d.id !== pageUid)
+        // Both sides flip Enter a code → Devices once another device is on this code.
+        if (peers.length > 0 || isPlayerLinked()) {
+          setDeviceLinkMode('link')
+        }
+        if (!isPlayerLinked()) return
+        const peer = peers.find((d) => {
+          const n = normalizeViewCode(d.name || '')
+          return isValidViewCode(n)
+        })
+        if (!peer?.name) return
+        applyLinkedDisplayName(peer.name)
+      },
+    })
+    return () => {
+      playerDevicesHandle.current?.close()
+      playerDevicesHandle.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playerUid, pageUid])
+
   useEffect(() => {
     if (!catalog.loadedAt) return
-    setMissions((prev) => withAutoMissionNames(prev))
+    setMissions((prev) => repairMissionLocations(withAutoMissionNames(prev)))
   }, [catalog.loadedAt, catalog.locations])
+
+  useEffect(() => {
+    if (!placeKey) return
+    setRoute((r) => (r ? refreshCustomLegs(r, startId) : r))
+  }, [placeKey, startId])
+
+  useEffect(() => {
+    applyTextZoom(textZoom)
+    saveTextZoom(textZoom)
+  }, [textZoom])
 
   useEffect(() => {
     if (!shareNeedsRoute.current) return
@@ -953,7 +1770,17 @@ export default function App() {
     if (!access) {
       liveHandle.current?.close()
       liveHandle.current = null
+      setLiveMembers([])
+      setPublicEditGranted(false)
+      guestEditRoomIdRef.current = null
       return
+    }
+    if (access.role === 'view' || access.role === 'run') {
+      capturePreJoinSnapshot()
+    }
+    if (access.role !== 'view') {
+      setPublicEditGranted(false)
+      guestEditRoomIdRef.current = null
     }
     const eager = access.role === 'edit' && isLiveOrigin(access.roomId)
     if (!eager) {
@@ -963,7 +1790,7 @@ export default function App() {
     const handle = startLiveLink({
       role: access.role,
       topicId: access.role === 'view' ? access.viewId : access.roomId,
-      clientId: liveClientId(),
+      clientId: pageUid,
       eager,
       getViewId: () => {
         if (access.role === 'view') return null
@@ -978,6 +1805,26 @@ export default function App() {
         if (stored?.roomId === access.roomId) return stored.runKey
         return runKeyRef.current
       },
+      getDisplayName: () => loadDisplayName() || shareDisplayName,
+      getNameVerified: () => {
+        const name = normalizeViewCode(loadDisplayName() || shareDisplayName)
+        return isValidViewCode(name) && isHandleRsiVerified(name)
+      },
+      getPlayerId: () => livePlayerId() || playerUid,
+      getMemberAccess: () =>
+        access.role === 'edit' && isLiveOrigin(access.roomId)
+          ? getMemberAccessMap()
+          : {},
+      getPublicGrantKeys: () => {
+        if (access.role !== 'edit' || !isLiveOrigin(access.roomId)) return null
+        const stored = loadLiveRoom()
+        if (stored?.roomId === access.roomId) {
+          return { roomId: stored.roomId, writeKey: stored.writeKey }
+        }
+        return { roomId: access.roomId, writeKey: access.writeKey }
+      },
+      getGuestEditRoomId: () =>
+        access.role === 'view' ? guestEditRoomIdRef.current : null,
       getStatus: () =>
         liveStatusRef.current ?? {
           capacityMode,
@@ -992,9 +1839,57 @@ export default function App() {
           actions: [],
           step: 0,
         },
-      onStatus: (snap, viewId, runKey) => {
+      onPresence: (members) => {
+        // Linked devices (same connection code) inherit the party's view/edit grant.
+        if (access.role === 'edit' && isLiveOrigin(access.roomId)) {
+          const accessMap = getMemberAccessMap()
+          const byKey = new Map<string, MemberAccess>()
+          for (const m of members) {
+            const key = m.playerId || partyIdentityKey(m.name) || m.id
+            const granted =
+              accessMap[m.id] ?? accessMap[m.playerId] ?? m.access
+            const prev = byKey.get(key)
+            if (!prev || granted === 'edit') byKey.set(key, granted)
+          }
+          let changed = false
+          for (const m of members) {
+            const key = m.playerId || partyIdentityKey(m.name) || m.id
+            const want = byKey.get(key) ?? 'view'
+            if ((accessMap[m.id] ?? 'view') !== want) {
+              setMemberAccess(m.id, want)
+              changed = true
+            }
+            if (m.playerId && (accessMap[m.playerId] ?? 'view') !== want) {
+              setMemberAccess(m.playerId, want)
+              changed = true
+            }
+          }
+          if (changed) {
+            setLiveMembers(
+              members.map((m) => ({
+                ...m,
+                access:
+                  byKey.get(m.playerId || partyIdentityKey(m.name) || m.id) ??
+                  m.access,
+              })),
+            )
+            window.setTimeout(() => liveHandle.current?.publish(), 0)
+            return
+          }
+        }
+        setLiveMembers(members)
+      },
+      onStatus: (snap, meta) => {
+        const viewId = meta?.viewId
+        const runKey = meta?.runKey
+        const grant = meta?.grant
         if (viewId) {
           viewIdRef.current = viewId
+          if (access.role === 'edit' && isLiveOrigin(access.roomId)) {
+            setShareDisplayName((prev) => prev || viewId)
+          } else if (access.role === 'view') {
+            setShareJoinCode((prev) => prev || viewId)
+          }
           setShareLinks((current) =>
             current && (current.edit || current.run) && !current.view
               ? { ...current, view: viewShareUrl(viewId) }
@@ -1009,6 +1904,16 @@ export default function App() {
               : current,
           )
         }
+        // Stay on #v… — grant edit in memory only so the URL never carries perm.
+        if (access.role === 'view' && meta?.hasGrants) {
+          if (grant?.access === 'edit' && grant.roomId) {
+            guestEditRoomIdRef.current = grant.roomId
+            setPublicEditGranted(true)
+          } else {
+            guestEditRoomIdRef.current = null
+            setPublicEditGranted(false)
+          }
+        }
         lastRemoteKey.current = liveSnapKey(snap)
         liveSeenRemote.current = true
         applyLiveRef.current(snap)
@@ -1020,12 +1925,16 @@ export default function App() {
       handle.close()
       if (liveHandle.current === handle) liveHandle.current = null
     }
-    // Restart only when the link in the address bar changes.
+    // Restart when the link changes, host renames the public SC code, or device id resets.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageHash])
+  }, [pageHash, hostViewEpoch, pageUid])
 
   useEffect(() => {
-    if (liveRole !== 'edit' && liveRole !== 'run') return
+    const canPublish =
+      liveRole === 'edit' ||
+      liveRole === 'run' ||
+      (liveRole === 'view' && publicEditGranted)
+    if (!canPublish) return
     if (!liveSeenRemote.current) return
     const timer = window.setTimeout(() => {
       const current = liveStatusRef.current
@@ -1038,6 +1947,7 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [
     liveRole,
+    publicEditGranted,
     missions,
     route,
     doneActions,
@@ -1049,6 +1959,12 @@ export default function App() {
     customScu,
     capacityScu,
   ])
+
+  // Name / grant changes: refresh presence (and room publish if edit-granted).
+  useEffect(() => {
+    if (liveRole !== 'view') return
+    liveHandle.current?.publish()
+  }, [liveRole, shareDisplayName, publicEditGranted])
 
   useEffect(() => {
     if (!copiedLink) return
@@ -1680,7 +2596,7 @@ export default function App() {
     setRouteRearrange(false)
     setRouteStep(0)
     setConfigCollapsed(true)
-    setMissionsCollapsed(true)
+    setHaulPanelCollapsed(true)
     setWorkspace('route')
   }
 
@@ -1758,6 +2674,7 @@ export default function App() {
       fromId,
       { trustCargoAfter: contiguous || resequenced != null },
     )
+    setPlaceRestDirty(false)
     if (!next) return
     setRoute(next)
     const doneCount = groupRouteByLocation(prefix).length
@@ -1767,6 +2684,21 @@ export default function App() {
     const restGroups = groupRouteByLocation(next.stops)
     setRouteStep(Math.max(0, Math.min(doneCount - 1, restGroups.length - 1)))
     setRestHere(null)
+  }
+
+  /** After a campsite distance change, replan the stops still ahead. */
+  function calculateRestAfterPlace() {
+    if (viewOnly || !route || !startId) return
+    const groups = labelCustomGroupNames(groupRouteByLocation(route.stops), missions)
+    const safeStep = Math.max(0, Math.min(routeStep, Math.max(0, groups.length - 1)))
+    const doneIdx = followingDoneIndices(doneGroups, groups.length, safeStep)
+    if (doneIdx.length > 0 && doneIdx.length < groups.length) {
+      calculateRest(safeStep)
+      setPlaceRestDirty(false)
+      return
+    }
+    replanRestAfterAmend(repairMissionLocations(missions))
+    setPlaceRestDirty(false)
   }
 
   function calculateRest(currentStep: number) {
@@ -2333,6 +3265,33 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
+            <div className="text-zoom" role="group" aria-label="Text size">
+              <button
+                type="button"
+                disabled={textZoom <= TEXT_ZOOM_MIN}
+                aria-label="Smaller text"
+                onClick={() => setTextZoom((z) => clampTextZoom(z - TEXT_ZOOM_STEP))}
+              >
+                A−
+              </button>
+              <button
+                type="button"
+                className="text-zoom-value"
+                title="Reset text size"
+                aria-label={`Text size ${textZoom}%. Reset to 100%`}
+                onClick={() => setTextZoom(TEXT_ZOOM_MIN)}
+              >
+                {textZoom}%
+              </button>
+              <button
+                type="button"
+                disabled={textZoom >= TEXT_ZOOM_MAX}
+                aria-label="Larger text"
+                onClick={() => setTextZoom((z) => clampTextZoom(z + TEXT_ZOOM_STEP))}
+              >
+                A+
+              </button>
+            </div>
             <button
               type="button"
               className="ghost"
@@ -2344,8 +3303,7 @@ export default function App() {
             <button
               type="button"
               className="ghost"
-              disabled={!missions.length}
-              title="Share an all-edit link, a loads-and-stops link, and a view-only link"
+              title="Host under Your name, or join someone else’s name"
               onClick={openShare}
             >
               Share
@@ -2488,143 +3446,61 @@ export default function App() {
             )}
           </section>
 
-          <section className={`panel collapsible${missionsCollapsed ? ' collapsed' : ''}${lockPlan ? ' plan-locked' : ''}`}>
-            <div
-              className="panel-head collapse-bar"
-              role="button"
-              tabIndex={0}
-              aria-expanded={!missionsCollapsed}
-              aria-label={missionsCollapsed ? 'Expand missions' : 'Minimize missions'}
-              onClick={() => setMissionsCollapsed((v) => !v)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault()
-                  setMissionsCollapsed((v) => !v)
-                }
-              }}
-            >
-              <h2 className="collapse-title">
-                {`Missions · ${activeMissions.length}/${missions.length} · ${activeScu} SCU`}
-              </h2>
+          <section
+            className={`panel collapsible haul-source-panel${haulPanelCollapsed ? ' collapsed' : ''}${lockPlan ? ' plan-locked' : ''}`}
+          >
+            <div className="panel-head haul-source-head">
               <div
-                className="panel-actions icon-actions"
-                onClick={(e) => e.stopPropagation()}
-                onKeyDown={(e) => e.stopPropagation()}
+                className="haul-source-tabs"
+                role="tablist"
+                aria-label="Haul source"
               >
                 <button
                   type="button"
-                  className="primary icon-btn add-btn"
-                  disabled={lockPlan}
+                  role="tab"
+                  id="haul-tab-missions"
+                  aria-selected={haulSourceTab === 'missions'}
+                  aria-controls="haul-panel-missions"
+                  className={`haul-source-tab${haulSourceTab === 'missions' ? ' is-active' : ''}`}
                   onClick={() => {
-                    setEditingMissionId(null)
-                    setDraft((d) => ({ ...d, code: nextMissionCode(missions) }))
-                    setModalStep('add')
+                    setHaulSourceTab('missions')
+                    setHaulPanelCollapsed(false)
                   }}
-                  title="Add mission"
-                  aria-label="Add mission"
                 >
-                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
-                    <path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5z" />
-                </svg>
+                  {haulPanelCollapsed && haulSourceTab === 'missions'
+                    ? `Missions · ${activeMissions.length}/${missions.length} · ${activeScu} SCU`
+                    : 'Missions'}
                 </button>
                 <button
                   type="button"
-                  className={`ghost icon-btn${missionsRearrangeMode ? ' active' : ''}`}
-                  disabled={lockPlan || missions.length < 2}
-                  onClick={() => setMissionsRearrangeMode((v) => !v)}
-                  title={
-                    missionsRearrangeMode
-                      ? 'Done rearranging'
-                      : 'Rearrange missions'
-                  }
-                  aria-label={
-                    missionsRearrangeMode
-                      ? 'Done rearranging'
-                      : 'Rearrange missions'
-                  }
-                  aria-pressed={missionsRearrangeMode}
+                  role="tab"
+                  id="haul-tab-commodity"
+                  aria-selected={haulSourceTab === 'commodity'}
+                  aria-controls="haul-panel-commodity"
+                  className={`haul-source-tab${haulSourceTab === 'commodity' ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setHaulSourceTab('commodity')
+                    setHaulPanelCollapsed(false)
+                  }}
                 >
-                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                    <path
-                      fill="currentColor"
-                      d="M4 7h16v2H4V7zm0 4h16v2H4v-2zm0 4h10v2H4v-2z"
-                    />
-                  </svg>
-                </button>
-                {missionsRearrangeMode ? (
-                  <button
-                    type="button"
-                    className="ghost icon-btn"
-                    disabled={lockPlan || missions.length < 2}
-                    onClick={sortMissionsByCodeAction}
-                    title="Sort by code"
-                    aria-label="Sort by code"
-                  >
-                    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                      <path
-                        fill="currentColor"
-                        d="M7 4h2v12h3l-4 5-4-5h3V4zm8 15h2V7h3l-4-5-4 5h3v12z"
-                      />
-                    </svg>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="ghost icon-btn"
-                  disabled={lockPlan || !undoStack.length}
-                  onClick={undoMissionChange}
-                  title={
-                    undoStack.length
-                      ? `Undo (${undoStack.length}/${UNDO_LIMIT})`
-                      : 'Nothing to undo'
-                  }
-                  aria-label="Undo"
-                >
-                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                    <path
-                      fill="currentColor"
-                      d="M12.5 8c-2.65 0-5.05 1-6.9 2.6L3 8v6h6l-2.25-2.25A7.96 7.96 0 0 1 12.5 10c3.04 0 5.64 1.7 6.94 4.2l1.8-.9C19.6 10.2 16.3 8 12.5 8z"
-                    />
-                </svg>
-                </button>
-                <button
-                  type="button"
-                  className="ghost icon-btn"
-                  disabled={lockPlan || !redoStack.length}
-                  onClick={redoMissionChange}
-                  title={
-                    redoStack.length
-                      ? `Redo (${redoStack.length}/${UNDO_LIMIT})`
-                      : 'Nothing to redo'
-                  }
-                  aria-label="Redo"
-                >
-                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                    <path
-                      fill="currentColor"
-                      d="M11.5 8c2.65 0 5.05 1 6.9 2.6L21 8v6h-6l2.25-2.25A7.96 7.96 0 0 0 11.5 10c-3.04 0-5.64 1.7-6.94 4.2l-1.8-.9C4.4 10.2 7.7 8 11.5 8z"
-                    />
-                </svg>
-                </button>
-                <button
-                  type="button"
-                  className="ghost icon-btn danger"
-                  onClick={requestPurgeMissions}
-                  disabled={lockPlan || !missions.length}
-                  title="Purge all missions"
-                  aria-label="Purge all missions"
-                >
-                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                    <path
-                      fill="currentColor"
-                      d="M6 7h12v2H6V7zm2 3h2v8H8v-8zm3 0h2v8h-2v-8zm3 0h2v8h-2v-8zM9 4h6l1 1h4v2H4V5h4l1-1z"
-                    />
-                </svg>
+                  Commodity Hauling (data: UEX)
                 </button>
               </div>
-              <span className="collapse-arrow" aria-hidden>
-                {missionsCollapsed ? '▾' : '▴'}
-              </span>
+              <button
+                type="button"
+                className="collapse-toggle"
+                aria-expanded={!haulPanelCollapsed}
+                aria-label={
+                  haulPanelCollapsed
+                    ? 'Expand haul source'
+                    : 'Minimize haul source'
+                }
+                onClick={() => setHaulPanelCollapsed((v) => !v)}
+              >
+                <span className="collapse-arrow" aria-hidden>
+                  {haulPanelCollapsed ? '▾' : '▴'}
+                </span>
+              </button>
             </div>
 
             <input
@@ -2641,8 +3517,141 @@ export default function App() {
               }}
             />
 
-            {!missionsCollapsed && (
-              <div className="mission-list-wrap">
+            {!haulPanelCollapsed && haulSourceTab === 'missions' ? (
+              <div
+                className="mission-list-wrap"
+                role="tabpanel"
+                id="haul-panel-missions"
+                aria-labelledby="haul-tab-missions"
+              >
+                <div className="mission-toolbar">
+                  <p className="mission-toolbar-meta">
+                    {activeMissions.length}/{missions.length} · {activeScu} SCU
+                  </p>
+                  <div className="panel-actions icon-actions mission-toolbar-actions">
+                    <button
+                      type="button"
+                      className="primary icon-btn add-btn"
+                      disabled={lockPlan}
+                      onClick={() => {
+                        setEditingMissionId(null)
+                        setDraft((d) => ({
+                          ...d,
+                          code: nextMissionCode(missions),
+                        }))
+                        setModalStep('add')
+                      }}
+                      title="Add mission"
+                      aria-label="Add mission"
+                    >
+                      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                        <path
+                          fill="currentColor"
+                          d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5z"
+                        />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className={`ghost icon-btn${missionsRearrangeMode ? ' active' : ''}`}
+                      disabled={lockPlan || missions.length < 2}
+                      onClick={() => setMissionsRearrangeMode((v) => !v)}
+                      title={
+                        missionsRearrangeMode
+                          ? 'Done rearranging'
+                          : 'Rearrange missions'
+                      }
+                      aria-label={
+                        missionsRearrangeMode
+                          ? 'Done rearranging'
+                          : 'Rearrange missions'
+                      }
+                      aria-pressed={missionsRearrangeMode}
+                    >
+                      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                        <path
+                          fill="currentColor"
+                          d="M4 7h16v2H4V7zm0 4h16v2H4v-2zm0 4h10v2H4v-2z"
+                        />
+                      </svg>
+                    </button>
+                    {missionsRearrangeMode ? (
+                      <button
+                        type="button"
+                        className="ghost icon-btn"
+                        disabled={lockPlan || missions.length < 2}
+                        onClick={sortMissionsByCodeAction}
+                        title="Sort by code"
+                        aria-label="Sort by code"
+                      >
+                        <svg
+                          viewBox="0 0 24 24"
+                          width="15"
+                          height="15"
+                          aria-hidden
+                        >
+                          <path
+                            fill="currentColor"
+                            d="M7 4h2v12h3l-4 5-4-5h3V4zm8 15h2V7h3l-4-5-4 5h3v12z"
+                          />
+                        </svg>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="ghost icon-btn"
+                      disabled={lockPlan || !undoStack.length}
+                      onClick={undoMissionChange}
+                      title={
+                        undoStack.length
+                          ? `Undo (${undoStack.length}/${UNDO_LIMIT})`
+                          : 'Nothing to undo'
+                      }
+                      aria-label="Undo"
+                    >
+                      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                        <path
+                          fill="currentColor"
+                          d="M12.5 8c-2.65 0-5.05 1-6.9 2.6L3 8v6h6l-2.25-2.25A7.96 7.96 0 0 1 12.5 10c3.04 0 5.64 1.7 6.94 4.2l1.8-.9C19.6 10.2 16.3 8 12.5 8z"
+                        />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost icon-btn"
+                      disabled={lockPlan || !redoStack.length}
+                      onClick={redoMissionChange}
+                      title={
+                        redoStack.length
+                          ? `Redo (${redoStack.length}/${UNDO_LIMIT})`
+                          : 'Nothing to redo'
+                      }
+                      aria-label="Redo"
+                    >
+                      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                        <path
+                          fill="currentColor"
+                          d="M11.5 8c2.65 0 5.05 1 6.9 2.6L21 8v6h-6l2.25-2.25A7.96 7.96 0 0 0 11.5 10c-3.04 0-5.64 1.7-6.94 4.2l-1.8-.9C4.4 10.2 7.7 8 11.5 8z"
+                        />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost icon-btn danger"
+                      onClick={requestPurgeMissions}
+                      disabled={lockPlan || !missions.length}
+                      title="Purge all missions"
+                      aria-label="Purge all missions"
+                    >
+                      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                        <path
+                          fill="currentColor"
+                          d="M6 7h12v2H6V7zm2 3h2v8H8v-8zm3 0h2v8h-2v-8zm3 0h2v8h-2v-8zM9 4h6l1 1h4v2H4V5h4l1-1z"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
                 <div
                   ref={missionActionProbeRef}
                   className="mission-action-fit-probe"
@@ -2815,36 +3824,124 @@ export default function App() {
                 })}
           </ul>
               </div>
-            )}
+            ) : null}
+
+            <div
+              role="tabpanel"
+              id="haul-panel-commodity"
+              aria-labelledby="haul-tab-commodity"
+              hidden={haulPanelCollapsed || haulSourceTab !== 'commodity'}
+            >
+              <PanelErrorBoundary label="Commodity hauling">
+                <Suspense
+                  fallback={<p className="hint">Loading commodity hauling…</p>}
+                >
+                  <CommodityHaulPanel
+                    capacityScu={capacityScu}
+                    active={
+                      !haulPanelCollapsed && haulSourceTab === 'commodity'
+                    }
+                  />
+                </Suspense>
+              </PanelErrorBoundary>
+            </div>
           </section>
         </aside>
 
         <div className="route-column">
           <p className="column-kicker">Route</p>
         <section className={`route-panel panel${viewOnly ? ' plan-locked' : ''}`}>
-          <div className="panel-head">
-            <h2>Route summary</h2>
-            {liveRole && (
-              <span
-                className="method-tag"
-                title={
-                  liveRole === 'edit'
-                    ? 'This page can change the whole shared run'
-                    : liveRole === 'run'
-                      ? 'This page can update loads, unloads, and the remaining stops'
-                      : 'This link follows the route and cannot change it'
-                }
-              >
-                {liveConn !== 'live'
-                  ? 'Connecting'
-                  : liveRole === 'view'
-                    ? 'View only'
-                    : liveRole === 'run'
-                      ? 'Loads & stops'
-                      : 'All edit'}
-              </span>
+          <div className="panel-head route-summary-head">
+            <div className="route-summary-title-row">
+              <h2>Route summary</h2>
+              <div className="route-status-tags">
+                {liveRole && (
+                  <span
+                    className={`route-status-pill${liveConn === 'live' ? ' is-live' : ' is-wait'}${selfIsLiveHost ? ' is-hosting' : ''}`}
+                    title={
+                      liveRole === 'edit'
+                        ? 'Hosting this haul'
+                        : liveRole === 'run'
+                          ? 'Loads and stops link'
+                          : publicEditGranted
+                            ? 'Joined with edit from host'
+                            : 'Joined — view only'
+                    }
+                  >
+                    {liveConn !== 'live'
+                      ? 'Connecting…'
+                      : selfIsLiveHost
+                        ? 'Hosting'
+                        : liveRole === 'view'
+                          ? publicEditGranted
+                            ? 'Joined · edit'
+                            : 'Joined'
+                          : liveRole === 'run'
+                            ? 'Loads & stops'
+                            : 'Live'}
+                  </span>
+                )}
+                {liveRole && liveConn === 'live' && (
+                  <span
+                    className="route-status-pill route-party-count-pill"
+                    title="Players in this party"
+                  >
+                    {partyCount} {partyCount === 1 ? 'player' : 'players'}
+                  </span>
+                )}
+                {route && (
+                  <span className="route-status-pill route-method-pill">
+                    {route.method}
+                  </span>
+                )}
+              </div>
+            </div>
+            {liveRole && partyMembers.length > 0 && (
+              <div className="route-party" aria-label="Party">
+                <div className="route-party-chips">
+                  {partyMembers.map((member) => (
+                    <span
+                      key={member.key}
+                      className={`route-party-chip${member.isHost ? ' is-host' : ''}${member.isYou ? ' is-you' : ''}${member.nameVerified ? ' is-verified' : ''}`}
+                      title={
+                        [
+                          member.name,
+                          member.isHost ? 'host' : '',
+                          member.isYou ? 'you' : '',
+                          member.nameVerified ? 'RSI verified' : '',
+                          member.ids.length > 1
+                            ? `${member.ids.length} devices`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
+                      }
+                    >
+                      {member.name}
+                      {member.ids.length > 1 ? (
+                        <span
+                          className="route-party-device-count"
+                          title={`${member.ids.length} connected devices`}
+                        >
+                          [{member.ids.length}]
+                        </span>
+                      ) : null}
+                      {member.nameVerified ? (
+                        <span
+                          className="route-party-verified-mark"
+                          title="RSI verified"
+                        >
+                          RSI
+                        </span>
+                      ) : null}
+                      {member.isHost ? (
+                        <span className="route-party-host-mark">host</span>
+                      ) : null}
+                    </span>
+                  ))}
+                </div>
+              </div>
             )}
-            {route && <span className="method-tag">{route.method}</span>}
           </div>
 
           {!route && liveRole === 'view' && (
@@ -2884,6 +3981,29 @@ export default function App() {
               onLoadNote={setCargoLoadNote}
               readOnly={viewOnly}
               limited={liveRole === 'run'}
+              map={
+                <RouteMap
+                  missions={missions}
+                  routeGroups={routeGroups}
+                  startId={startId}
+                  step={routeStep}
+                  doneGroups={doneGroups}
+                  placeKey={placeKey}
+                />
+              }
+              locate={
+                <MissingPositions
+                  missions={missions}
+                  routeGroups={routeGroups}
+                  startId={startId}
+                  step={routeStep}
+                  placeKey={placeKey}
+                  readOnly={viewOnly}
+                  onReadings={setPlaceReadings}
+                  showCalculateRest={placeRestDirty}
+                  onCalculateRest={calculateRestAfterPlace}
+                />
+              }
             />
           )}
         </section>
@@ -2914,7 +4034,7 @@ export default function App() {
 
       {shareLinks && (
         <div
-          className="modal-backdrop"
+          className="modal-backdrop share-backdrop"
           role="presentation"
           onClick={() => setShareLinks(null)}
         >
@@ -2925,72 +4045,849 @@ export default function App() {
             aria-describedby="share-desc"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="panel-head">
-              <h2 id="share-title">Share links</h2>
+            <div className="share-modal-head">
+              <div className="panel-head">
+                <h2 id="share-title">Share</h2>
+              </div>
+              <p id="share-desc" className="hint share-modal-desc">
+                {shareLinks.edit
+                  ? 'Hosting — others join with Your name.'
+                  : shareLinks.view
+                    ? 'Joined their haul. Leave anytime from here.'
+                    : shareLinks.run
+                      ? 'On a loads-and-stops link.'
+                      : 'Host with Your name, or join theirs.'}
+              </p>
             </div>
-            <p id="share-desc" className="hint">
-              {shareLinks.edit
-                ? 'All edit can change the whole run. Loads and stops can update cargo and the remaining stops, not the missions or ship. View only follows along. They stay current while an edit page is open.'
-                : shareLinks.run
-                  ? 'Loads and stops can update cargo and the remaining stops. View only follows along and cannot change them.'
-                  : 'This link follows the route and cannot change it.'}
-            </p>
-            {shareLinks.edit && (
-              <label className="field share-link-field">
-                <span>All edit</span>
-                <div className="share-link-row">
-                  <input
-                    readOnly
-                    value={shareLinks.edit}
-                    autoFocus
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
-                  <button type="button" className="ghost" onClick={() => void copyShareField('edit')}>
-                    {copiedLink === 'edit' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-              </label>
-            )}
-            {shareLinks.run && (
-              <label className="field share-link-field">
-                <span>Loads and stops</span>
-                <div className="share-link-row">
-                  <input
-                    readOnly
-                    value={shareLinks.run}
-                    autoFocus={!shareLinks.edit}
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
-                  <button type="button" className="ghost" onClick={() => void copyShareField('run')}>
-                    {copiedLink === 'run' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-              </label>
-            )}
-            <label className="field share-link-field">
-              <span className="locked-label">
-                <LockIcon />
-                View only
-              </span>
-              <div className="share-link-row">
-                <input
-                  readOnly
-                  value={shareLinks.view || 'Waiting for the live connection…'}
-                  onFocus={(e) => e.currentTarget.select()}
-                />
+
+            <div className="share-modal-body">
+              <section
+                className={`share-section share-card share-card-name${shareNameCollapsed ? ' is-collapsed' : ''}`}
+                aria-labelledby="share-name-label"
+              >
                 <button
                   type="button"
-                  className="ghost"
-                  disabled={!shareLinks.view}
-                  onClick={() => void copyShareField('view')}
+                  className="share-card-toggle"
+                  aria-expanded={!shareNameCollapsed}
+                  aria-controls="share-name-body"
+                  onClick={() => setShareNameCollapsed((v) => !v)}
                 >
-                  {copiedLink === 'view' ? 'Copied' : 'Copy'}
+                  <h3 id="share-name-label" className="share-section-title">
+                    Name
+                    {rsiNameVerified ? (
+                      <span
+                        className="share-rsi-badge"
+                        title="Verified via RSI short bio"
+                      >
+                        RSI verified
+                      </span>
+                    ) : null}
+                  </h3>
+                  {shareNameCollapsed &&
+                  isValidViewCode(normalizeViewCode(shareDisplayName)) ? (
+                    <span className="share-card-summary">
+                      {normalizeViewCode(shareDisplayName)}
+                    </span>
+                  ) : null}
+                  <span className="share-card-arrow" aria-hidden>
+                    {shareNameCollapsed ? '▾' : '▴'}
+                  </span>
                 </button>
-              </div>
-            </label>
-            <div className="modal-actions">
-              <button type="button" className="primary" onClick={() => setShareLinks(null)}>
+                {!shareNameCollapsed ? (
+                  <div id="share-name-body" className="share-card-body">
+                    <p className="hint share-code-hint">
+                      Your RSI handle. Others join with it.
+                      {!rsiNameVerified ? ' Verify with a short-bio code.' : ''}
+                    </p>
+                    <div className="share-field-stack">
+                      <div className="share-input-copy">
+                        <input
+                          value={shareDisplayName}
+                          spellCheck={false}
+                          autoCapitalize="off"
+                          autoCorrect="off"
+                          maxLength={48}
+                          placeholder="YourRSI_Handle"
+                          disabled={hostBusy}
+                          autoFocus={!shareLinks.edit && !shareLinks.view}
+                          onChange={(e) => {
+                            setShareDisplayName(e.target.value)
+                            setShareViewCodeError('')
+                          }}
+                          onBlur={() => {
+                            const saved = saveDisplayName(shareDisplayName)
+                            shareDisplayNameRef.current = saved
+                            setShareDisplayName(saved)
+                            if (isValidViewCode(saved)) {
+                              void publishPlayerProfile(saved)
+                              playerDevicesHandle.current?.refresh()
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key !== 'Enter') return
+                            e.preventDefault()
+                            if (shareLinks.edit) void applyPublicShareCode()
+                            else if (!shareLinks.view && !shareLinks.run) {
+                              void startHostingShare()
+                            }
+                          }}
+                          onFocus={(e) => e.currentTarget.select()}
+                        />
+                        <button
+                          type="button"
+                          className="share-input-copy-btn"
+                          disabled={
+                            !isValidViewCode(normalizeViewCode(shareDisplayName))
+                          }
+                          aria-label="Copy Your name"
+                          onClick={() => void copyShareField('name')}
+                        >
+                          {copiedLink === 'name' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <div className="share-action-row">
+                        {shareLinks.edit ? (
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={hostBusy}
+                            onClick={() => void applyPublicShareCode()}
+                          >
+                            {hostBusy ? 'Checking…' : 'Set'}
+                          </button>
+                        ) : null}
+                        {!rsiNameVerified ? (
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={
+                              !isValidViewCode(
+                                normalizeViewCode(shareDisplayName),
+                              )
+                            }
+                            onClick={openRsiVerifyPopup}
+                          >
+                            Verify RSI
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                    {publicEditGranted ? (
+                      <p className="hint share-code-hint share-uid-line">
+                        Edit granted on this join
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+
+              <section
+                className={`share-section share-card share-card-devices${shareDevicesCollapsed ? ' is-collapsed' : ''}`}
+                aria-labelledby="share-devices-label"
+              >
+                <button
+                  type="button"
+                  className="share-card-toggle"
+                  aria-expanded={!shareDevicesCollapsed}
+                  aria-controls="share-devices-body"
+                  onClick={() => setShareDevicesCollapsed((v) => !v)}
+                >
+                  <h3 id="share-devices-label" className="share-section-title">
+                    Devices
+                    {hasPeerDevices ? (
+                      <span className="share-card-count">
+                        {playerDevices.length}
+                      </span>
+                    ) : null}
+                  </h3>
+                  {shareDevicesCollapsed ? (
+                    <span className="share-card-summary">
+                      {hasPeerDevices
+                        ? `${playerDevices.length} linked`
+                        : devicesConnected
+                          ? 'Linked'
+                          : 'Not linked'}
+                    </span>
+                  ) : null}
+                  <span className="share-card-arrow" aria-hidden>
+                    {shareDevicesCollapsed ? '▾' : '▴'}
+                  </span>
+                </button>
+                {!shareDevicesCollapsed ? (
+                  <div id="share-devices-body" className="share-card-body">
+                    <p className="hint share-code-hint">
+                      {devicesConnected
+                        ? 'Same connection code on every linked device.'
+                        : 'Share a code or enter one to link devices as one player.'}
+                    </p>
+                    {devicesConnected ? (
+                      <p className="share-device-linked" role="status">
+                        {hasPeerDevices
+                          ? `${playerDevices.length} devices on this code`
+                          : 'Linked — waiting for the other device'}
+                        {linkPlayerBusy ? ' · updating Your name…' : ''}.
+                      </p>
+                    ) : null}
+                    <div
+                      className="share-device-toggle"
+                      role="group"
+                      aria-label="Device link"
+                    >
+                      <button
+                        type="button"
+                        className={`ghost${deviceLinkMode === 'share' ? ' is-selected' : ''}`}
+                        aria-pressed={deviceLinkMode === 'share'}
+                        onClick={() => {
+                          setDeviceLinkMode('share')
+                          setLinkPlayerError('')
+                        }}
+                      >
+                        Share my code
+                      </button>
+                      <button
+                        type="button"
+                        className={`ghost${deviceLinkMode === 'link' ? ' is-selected' : ''}`}
+                        aria-pressed={deviceLinkMode === 'link'}
+                        onClick={() => {
+                          setDeviceLinkMode('link')
+                          setLinkPlayerError('')
+                        }}
+                      >
+                        {devicesConnected ? 'Linked list' : 'Enter a code'}
+                      </button>
+                    </div>
+                    <div className="share-device-panel">
+                      {deviceLinkMode === 'share' ? (
+                        <div className="share-field-stack">
+                          <div className="share-input-copy">
+                            <input
+                              readOnly
+                              value={playerUid}
+                              spellCheck={false}
+                              aria-label={
+                                devicesConnected
+                                  ? 'Shared connection code'
+                                  : 'Your connection code'
+                              }
+                              onFocus={(e) => e.currentTarget.select()}
+                            />
+                            <button
+                              type="button"
+                              className="share-input-copy-btn"
+                              aria-label="Copy connection code"
+                              onClick={() => void copyShareField('player')}
+                            >
+                              {copiedLink === 'player' ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
+                          <label className="share-device-rename">
+                            <span className="share-device-rename-label">
+                              Device name
+                            </span>
+                            <input
+                              value={deviceLabel}
+                              spellCheck={false}
+                              maxLength={24}
+                              placeholder="Phone, PC…"
+                              aria-label="Rename this device"
+                              onChange={(e) => setDeviceLabel(e.target.value)}
+                              onBlur={() => {
+                                const saved = saveDeviceLabel(deviceLabel)
+                                deviceLabelRef.current = saved
+                                setDeviceLabel(saved)
+                                playerDevicesHandle.current?.refresh()
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key !== 'Enter') return
+                                e.preventDefault()
+                                ;(e.currentTarget as HTMLInputElement).blur()
+                              }}
+                            />
+                          </label>
+                          <p className="hint share-code-hint share-device-id-line">
+                            Device id{' '}
+                            <code className="share-device-id">{pageUid}</code>
+                          </p>
+                          <div className="share-action-row">
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={resetDeviceIdentity}
+                            >
+                              Reset device id
+                            </button>
+                          </div>
+                        </div>
+                      ) : devicesConnected ? (
+                        <div className="share-field-stack">
+                          <ul
+                            className="share-device-list"
+                            aria-label="Linked devices"
+                          >
+                            {playerDevices.map((device) => {
+                              const isYou = device.id === pageUid
+                              return (
+                                <li
+                                  key={device.id}
+                                  className={`share-device-row${isYou ? ' is-you' : ''}`}
+                                >
+                                  {isYou ? (
+                                    <input
+                                      className="share-device-rename-input"
+                                      value={deviceLabel}
+                                      spellCheck={false}
+                                      maxLength={24}
+                                      placeholder="Rename this device"
+                                      aria-label="Rename this device"
+                                      onChange={(e) =>
+                                        setDeviceLabel(e.target.value)
+                                      }
+                                      onBlur={() => {
+                                        const saved = saveDeviceLabel(deviceLabel)
+                                        deviceLabelRef.current = saved
+                                        setDeviceLabel(saved)
+                                        playerDevicesHandle.current?.refresh()
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key !== 'Enter') return
+                                        e.preventDefault()
+                                        ;(
+                                          e.currentTarget as HTMLInputElement
+                                        ).blur()
+                                      }}
+                                    />
+                                  ) : (
+                                    <span className="share-device-label">
+                                      {device.label || shortClientLabel(device.id)}
+                                    </span>
+                                  )}
+                                  <code className="share-device-id">
+                                    {device.id}
+                                  </code>
+                                </li>
+                              )
+                            })}
+                          </ul>
+                          {!hasPeerDevices ? (
+                            <p className="hint share-code-hint">
+                              Waiting for the other device on this code…
+                            </p>
+                          ) : null}
+                          {playerLinked ? (
+                            <div className="share-action-row">
+                              <button
+                                type="button"
+                                className="ghost"
+                                onClick={disconnectPlayerLink}
+                              >
+                                Disconnect
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <div className="share-field-stack">
+                          <input
+                            value={linkPlayerCode}
+                            spellCheck={false}
+                            autoCapitalize="off"
+                            autoCorrect="off"
+                            placeholder="Paste connection code"
+                            disabled={linkPlayerBusy}
+                            onChange={(e) => {
+                              setLinkPlayerCode(e.target.value)
+                              setLinkPlayerError('')
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key !== 'Enter') return
+                              e.preventDefault()
+                              void linkPlayerConnection()
+                            }}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                          <div className="share-action-row">
+                            <button
+                              type="button"
+                              className="primary"
+                              disabled={
+                                linkPlayerBusy ||
+                                !isValidPlayerCode(
+                                  normalizePlayerCode(linkPlayerCode),
+                                )
+                              }
+                              onClick={() => void linkPlayerConnection()}
+                            >
+                              {linkPlayerBusy ? 'Linking…' : 'Link device'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="share-device-error-slot" aria-live="polite">
+                        {linkPlayerError ? (
+                          <span className="field-error">{linkPlayerError}</span>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </section>
+
+              <section
+                className={`share-section share-card share-card-hosting share-section-host${shareHostingCollapsed ? ' is-collapsed' : ''}`}
+                aria-labelledby="share-host-label"
+              >
+                <button
+                  type="button"
+                  className="share-card-toggle"
+                  aria-expanded={!shareHostingCollapsed}
+                  aria-controls="share-hosting-body"
+                  onClick={() => setShareHostingCollapsed((v) => !v)}
+                >
+                  <h3 id="share-host-label" className="share-section-title">
+                    Hosting
+                    {shareLinks.edit ? (
+                      <span className="share-card-count">{partyCount}</span>
+                    ) : null}
+                  </h3>
+                  {shareHostingCollapsed ? (
+                    <span className="share-card-summary">
+                      {shareLinks.edit
+                        ? `Live · ${partyCount} in party`
+                        : shareLinks.view
+                          ? 'Joined elsewhere'
+                          : 'Not hosting'}
+                    </span>
+                  ) : null}
+                  <span className="share-card-arrow" aria-hidden>
+                    {shareHostingCollapsed ? '▾' : '▴'}
+                  </span>
+                </button>
+                {!shareHostingCollapsed ? (
+                  <div id="share-hosting-body" className="share-card-body">
+                    {shareLinks.edit ? (
+                      <>
+                        <p className="hint share-code-hint">
+                          Live under Your name. Set View or Edit per pilot.
+                        </p>
+                        <div className="share-members">
+                          {partyMembers.length <= 1 ? (
+                            <p className="hint share-code-hint">
+                              Waiting for joiners…
+                            </p>
+                          ) : (
+                            <ul className="share-members-list">
+                              {partyMembers.map((member) => (
+                                <li
+                                  key={member.key}
+                                  className="share-member-row"
+                                >
+                                  <span className="share-member-name">
+                                    {member.nameIsUid ? (
+                                      <code className="share-member-uid">
+                                        {member.name}
+                                      </code>
+                                    ) : (
+                                      <span className="share-member-handle">
+                                        {member.name}
+                                      </span>
+                                    )}
+                                    {member.ids.length > 1 ? (
+                                      <span className="share-member-uid-sub">
+                                        [{member.ids.length}]
+                                      </span>
+                                    ) : null}
+                                    {member.nameVerified ? (
+                                      <span
+                                        className="share-member-uid-sub share-member-verified"
+                                        title="RSI verified"
+                                      >
+                                        RSI
+                                      </span>
+                                    ) : null}
+                                    {member.isHost ? (
+                                      <span className="share-member-uid-sub">
+                                        host
+                                      </span>
+                                    ) : member.isYou ? (
+                                      <span className="share-member-uid-sub">
+                                        you
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  {member.isHost || member.isYou ? null : (
+                                    <div
+                                      className="share-member-perms"
+                                      role="group"
+                                      aria-label={`Permission for ${member.name}`}
+                                    >
+                                      <label
+                                        className={
+                                          member.access === 'view'
+                                            ? 'is-on'
+                                            : undefined
+                                        }
+                                      >
+                                        <input
+                                          type="radio"
+                                          name={`perm-${member.key}`}
+                                          checked={member.access === 'view'}
+                                          onChange={() =>
+                                            applyMemberPermission(
+                                              member.ids,
+                                              'view',
+                                              member.playerId,
+                                            )
+                                          }
+                                        />
+                                        View
+                                      </label>
+                                      <label
+                                        className={
+                                          member.access === 'edit'
+                                            ? 'is-on'
+                                            : undefined
+                                        }
+                                      >
+                                        <input
+                                          type="radio"
+                                          name={`perm-${member.key}`}
+                                          checked={member.access === 'edit'}
+                                          onChange={() =>
+                                            applyMemberPermission(
+                                              member.ids,
+                                              'edit',
+                                              member.playerId,
+                                            )
+                                          }
+                                        />
+                                        Edit
+                                      </label>
+                                    </div>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                        <label className="field share-link-field">
+                          <span className="locked-label">
+                            <LockIcon />
+                            Public join link
+                          </span>
+                          <div className="share-field-stack">
+                            <div className="share-input-copy">
+                              <input
+                                readOnly
+                                value={
+                                  shareLinks.view ||
+                                  'Waiting for the live connection…'
+                                }
+                                onFocus={(e) => e.currentTarget.select()}
+                              />
+                              <button
+                                type="button"
+                                className="share-input-copy-btn"
+                                disabled={!shareLinks.view}
+                                aria-label="Copy public join link"
+                                onClick={() => void copyShareField('view')}
+                              >
+                                {copiedLink === 'view' ? 'Copied' : 'Copy'}
+                              </button>
+                            </div>
+                            <div className="share-action-row">
+                              <button
+                                type="button"
+                                className="ghost danger"
+                                onClick={stopHostingShare}
+                              >
+                                Stop hosting
+                              </button>
+                            </div>
+                          </div>
+                        </label>
+                      </>
+                    ) : (
+                      <>
+                        <p className="hint share-code-hint">
+                          {shareLinks.view
+                            ? 'You are joined to someone else’s haul.'
+                            : 'Host a live haul others can join with Your name.'}
+                        </p>
+                        {!shareLinks.view && !shareLinks.run ? (
+                          <div className="share-action-row">
+                            <button
+                              type="button"
+                              className="primary"
+                              disabled={hostBusy}
+                              onClick={() => void startHostingShare()}
+                            >
+                              {hostBusy ? 'Checking…' : 'Host'}
+                            </button>
+                          </div>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                ) : null}
+              </section>
+
+              {!shareLinks.edit && (
+                <section
+                  className={`share-section share-card share-card-join share-section-join${shareJoinCollapsed ? ' is-collapsed' : ''}`}
+                  aria-labelledby="share-join-label"
+                >
+                  <button
+                    type="button"
+                    className="share-card-toggle"
+                    aria-expanded={!shareJoinCollapsed}
+                    aria-controls="share-join-body"
+                    onClick={() => setShareJoinCollapsed((v) => !v)}
+                  >
+                    <h3 id="share-join-label" className="share-section-title">
+                      Join
+                    </h3>
+                    {shareJoinCollapsed ? (
+                      <span className="share-card-summary">
+                        {shareLinks.view
+                          ? normalizeViewCode(shareJoinCode) || 'Joined'
+                          : 'Not joined'}
+                      </span>
+                    ) : null}
+                    <span className="share-card-arrow" aria-hidden>
+                      {shareJoinCollapsed ? '▾' : '▴'}
+                    </span>
+                  </button>
+                  {!shareJoinCollapsed ? (
+                    <div id="share-join-body" className="share-card-body">
+                      <p className="hint share-code-hint">
+                        Enter their Your name to follow their haul.
+                      </p>
+                      <div className="share-field-stack">
+                        <div className="share-input-copy">
+                          <input
+                            value={shareJoinCode}
+                            spellCheck={false}
+                            autoCapitalize="off"
+                            autoCorrect="off"
+                            placeholder="TheirName_01"
+                            onChange={(e) => {
+                              setShareJoinCode(e.target.value)
+                              setShareViewCodeError('')
+                            }}
+                            onBlur={() => {
+                              const normalized = normalizeViewCode(shareJoinCode)
+                              if (isValidViewCode(normalized)) {
+                                saveJoinViewCode(normalized)
+                                setShareJoinCode(normalized)
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key !== 'Enter') return
+                              e.preventDefault()
+                              joinWithPublicCode()
+                            }}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                          <button
+                            type="button"
+                            className="share-input-copy-btn"
+                            disabled={
+                              !isValidViewCode(normalizeViewCode(shareJoinCode))
+                            }
+                            aria-label="Copy join name"
+                            onClick={() => void copyShareField('join')}
+                          >
+                            {copiedLink === 'join' ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
+                        <div className="share-action-row">
+                          <button
+                            type="button"
+                            className="primary"
+                            onClick={joinWithPublicCode}
+                          >
+                            Join
+                          </button>
+                        </div>
+                      </div>
+                      {shareLinks.view ? (
+                        <div className="share-subblock">
+                          <label className="field share-link-field">
+                            <span className="locked-label">
+                              <LockIcon />
+                              Joined link
+                            </span>
+                            <div className="share-field-stack">
+                              <div className="share-input-copy">
+                                <input
+                                  readOnly
+                                  value={shareLinks.view}
+                                  onFocus={(e) => e.currentTarget.select()}
+                                />
+                                <button
+                                  type="button"
+                                  className="share-input-copy-btn"
+                                  aria-label="Copy joined link"
+                                  onClick={() => void copyShareField('view')}
+                                >
+                                  {copiedLink === 'view' ? 'Copied' : 'Copy'}
+                                </button>
+                              </div>
+                              <div className="share-action-row">
+                                <button
+                                  type="button"
+                                  className="ghost danger"
+                                  onClick={leaveLiveShare}
+                                >
+                                  Leave
+                                </button>
+                              </div>
+                            </div>
+                          </label>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </section>
+              )}
+
+              {shareLinks.run && (
+                <label className="field share-link-field share-section">
+                  <span>Loads and stops</span>
+                  <div className="share-field-stack">
+                    <div className="share-input-copy">
+                      <input
+                        readOnly
+                        value={shareLinks.run}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="share-input-copy-btn"
+                        aria-label="Copy loads and stops link"
+                        onClick={() => void copyShareField('run')}
+                      >
+                        {copiedLink === 'run' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {shareViewCodeError && (
+                <span className="field-error">{shareViewCodeError}</span>
+              )}
+            </div>
+
+            <div className="share-modal-foot">
+              <button
+                type="button"
+                className="primary share-close-btn"
+                onClick={() => setShareLinks(null)}
+              >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {rsiVerifyOpen && (
+        <div
+          className="modal-backdrop share-rsi-backdrop"
+          role="presentation"
+          onClick={closeRsiVerifyPopup}
+        >
+          <div
+            className="modal panel confirm-modal share-rsi-modal"
+            role="dialog"
+            aria-labelledby="rsi-verify-title"
+            aria-describedby="rsi-verify-desc"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="panel-head">
+              <h2 id="rsi-verify-title">Verify RSI</h2>
+            </div>
+            <p id="rsi-verify-desc" className="hint">
+              Paste this code into your RSI short bio for{' '}
+              <strong>{normalizeViewCode(shareDisplayName)}</strong>, save on
+              RSI, then check.
+            </p>
+            <div className="share-field-stack">
+              {rsiVerify?.code ? (
+                <div className="share-input-copy">
+                  <input
+                    readOnly
+                    value={rsiVerify.code}
+                    aria-label="RSI verification code"
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                  <button
+                    type="button"
+                    className="share-input-copy-btn"
+                    aria-label="Copy RSI verification code"
+                    onClick={async () => {
+                      if (!rsiVerify?.code) return
+                      try {
+                        await navigator.clipboard.writeText(rsiVerify.code)
+                        setCopiedLink('rsi')
+                      } catch {
+                        setCopiedLink('')
+                      }
+                    }}
+                  >
+                    {copiedLink === 'rsi' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              ) : null}
+              <div className="share-rsi-links">
+                <a
+                  href={rsiAccountProfileUrl()}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Edit RSI bio
+                </a>
+                {isValidViewCode(normalizeViewCode(shareDisplayName)) ? (
+                  <a
+                    href={rsiCitizenUrl(normalizeViewCode(shareDisplayName))}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    View profile
+                  </a>
+                ) : null}
+              </div>
+              <div className="share-device-error-slot" aria-live="polite">
+                {rsiVerifyMessage ? (
+                  <span className="field-error">{rsiVerifyMessage}</span>
+                ) : null}
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="ghost"
+                disabled={rsiVerifyBusy}
+                onClick={closeRsiVerifyPopup}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={rsiVerifyBusy}
+                onClick={refreshRsiVerifyCode}
+              >
+                New code
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={rsiVerifyBusy || !rsiVerify?.code}
+                onClick={() => void checkRsiVerification()}
+              >
+                {rsiVerifyBusy ? 'Checking…' : 'Check bio'}
               </button>
             </div>
           </div>

@@ -75,7 +75,24 @@ export function systemBodyLabel(system?: string): string | undefined {
   const s = system.toLowerCase()
   if (s === 'stanton') return 'Stanton'
   if (s === 'pyro') return 'Pyro'
+  if (s === 'nyx') return 'Nyx'
   return s.replace(/^./, (c) => c.toUpperCase())
+}
+
+/** Star-system labels used as a catalog body when the world is unknown. */
+export function isSystemBody(name: string): boolean {
+  const raw = normalizeBody(name).toLowerCase()
+  const grouped = planetGroup(name).toLowerCase()
+  return (
+    raw === 'stanton' ||
+    raw === 'pyro' ||
+    raw === 'nyx' ||
+    raw === 'unknown' ||
+    grouped === 'stanton' ||
+    grouped === 'pyro' ||
+    grouped === 'nyx' ||
+    grouped === 'unknown'
+  )
 }
 
 export type LocBodyRef = {
@@ -96,11 +113,11 @@ export function locationBodies(loc: LocBodyRef): string[] {
   const primary = normalizeBody(loc.body)
   const primaryPlanet = planetGroup(primary)
   // If catalog body is the star system (common for L-points), don't treat it as a planet world
-  if (primaryPlanet !== 'Stanton' && primaryPlanet !== 'Pyro') {
+  if (!isSystemBody(primaryPlanet) && !isSystemBody(primary)) {
     set.add(canonicalBodyName(primary, primaryPlanet))
     set.add(primaryPlanet)
   } else {
-    set.add(primaryPlanet)
+    set.add(systemBodyLabel(loc.system) ?? primaryPlanet)
   }
 
   const system = systemBodyLabel(loc.system)
@@ -120,6 +137,11 @@ export function locationBodies(loc: LocBodyRef): string[] {
       set.add(planet)
       if (system) set.add(system)
     }
+  }
+
+  if (/\blevski\b/i.test(text)) {
+    set.add('Delamar')
+    if (system) set.add(system)
   }
 
   return [...set]
@@ -152,7 +174,7 @@ export function buildPlanetBranches(bodies: string[]): PlanetBranch[] {
     const body = normalizeBody(raw)
     const planet = planetGroup(body)
     // Don't create filter trees from raw star-system body tags alone
-    if (planet === 'Stanton' || planet === 'Pyro') {
+    if (isSystemBody(planet)) {
       let set = byPlanet.get(planet)
       if (!set) {
         set = new Set()
@@ -170,7 +192,7 @@ export function buildPlanetBranches(bodies: string[]): PlanetBranch[] {
   }
 
   for (const [planet, set] of byPlanet) {
-    if (planet === 'Stanton' || planet === 'Pyro') {
+    if (isSystemBody(planet)) {
       set.add(planet)
       continue
     }
@@ -182,7 +204,7 @@ export function buildPlanetBranches(bodies: string[]): PlanetBranch[] {
     .map(([planet, set]) => {
       const list = [...set].map((b) => canonicalBodyName(b, planet))
       const unique = [...new Set(list)]
-      if (planet === 'Stanton' || planet === 'Pyro') {
+      if (isSystemBody(planet)) {
         return { planet, bodies: [planet], moons: [] as string[] }
       }
       const moons = (PLANET_MOONS[planet] ?? []).filter((m) =>
@@ -210,4 +232,20 @@ export function buildPlanetBranches(bodies: string[]): PlanetBranch[] {
 
 export function listPlanetGroups(bodies: string[]): string[] {
   return buildPlanetBranches(bodies).map((b) => b.planet)
+}
+
+/**
+ * Planet or moon a stop sits on. Some catalog rows only store the star system,
+ * so a city such as Lorville arrives as body "Stanton".
+ */
+export function surfaceBody(loc: LocBodyRef): string {
+  const text = `${loc.name} ${loc.shortName ?? ''} ${loc.id ?? ''}`
+  if (/\blevski\b/i.test(text)) return 'Delamar'
+  const station = text.match(/people'?s service station\s+\w+/i)
+  if (station) return station[0].replace(/\s+/g, ' ')
+  const body = normalizeBody(loc.body)
+  if (!isSystemBody(planetGroup(body)) && !isSystemBody(body)) return body
+  const worlds = locationBodies(loc).filter((tag) => !isSystemBody(tag))
+  const planet = worlds.find((tag) => !isMoon(tag))
+  return planet ?? worlds[0] ?? body
 }
