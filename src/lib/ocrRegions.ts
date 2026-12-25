@@ -131,7 +131,7 @@ export function markOcrRegionsAsDefault(regions: OcrRegionMap): void {
   writeKey(ACTIVE_KEY, clean)
 }
 
-type CropEnhance = 'none' | 'invert' | 'ink' | 'blue' | 'blueMask'
+export type CropEnhance = 'none' | 'invert' | 'ink' | 'blue' | 'blueMask' | 'flatten' | 'tophat'
 
 function isUiBlue(r: number, g: number, b: number): boolean {
   // SC contract “N SCU” accent — cyan/blue, not white/gray chrome
@@ -190,6 +190,110 @@ function whiteInkEnhance(ctx: CanvasRenderingContext2D, w: number, h: number): v
   }
   ctx.putImageData(img, 0, 0)
 }
+
+function luminance(d: Uint8ClampedArray, n: number): Float32Array {
+  const out = new Float32Array(n)
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    out[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]
+  }
+  return out
+}
+
+function writeInk(img: ImageData, ink: (p: number) => number): void {
+  const d = img.data
+  for (let p = 0, i = 0; i < d.length; p++, i += 4) {
+    const v = 255 - Math.max(0, Math.min(255, ink(p)))
+    d[i] = v
+    d[i + 1] = v
+    d[i + 2] = v
+    d[i + 3] = 255
+  }
+}
+
+/**
+ * Glare-proof ink for text blocks: each pixel is compared with its
+ * neighbourhood mean instead of a fixed level, so white text on a bright
+ * bloom still reads. Light text → dark ink.
+ */
+function flattenEnhance(ctx: CanvasRenderingContext2D, w: number, h: number, radius: number): void {
+  const img = ctx.getImageData(0, 0, w, h)
+  const bright = luminance(img.data, w * h)
+
+  const stride = w + 1
+  const sat = new Float64Array(stride * (h + 1))
+  for (let y = 0; y < h; y++) {
+    let row = 0
+    for (let x = 0; x < w; x++) {
+      row += bright[y * w + x]
+      sat[(y + 1) * stride + x + 1] = sat[y * stride + x + 1] + row
+    }
+  }
+
+  writeInk(img, (p) => {
+    const x = p % w
+    const y = (p - x) / w
+    const x0 = Math.max(0, x - radius)
+    const x1 = Math.min(w, x + radius + 1)
+    const y0 = Math.max(0, y - radius)
+    const y1 = Math.min(h, y + radius + 1)
+    const sum = sat[y1 * stride + x1] - sat[y0 * stride + x1] - sat[y1 * stride + x0] + sat[y0 * stride + x0]
+    const mean = sum / ((x1 - x0) * (y1 - y0))
+    return (bright[p] - mean - FLATTEN_FLOOR) * FLATTEN_GAIN
+  })
+  ctx.putImageData(img, 0, 0)
+}
+
+function rankFilter(src: Float32Array, w: number, h: number, r: number, useMax: boolean): Float32Array {
+  const pick = useMax ? Math.max : Math.min
+  const tmp = new Float32Array(src.length)
+  const out = new Float32Array(src.length)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let v = src[y * w + x]
+      for (let k = Math.max(0, x - r), end = Math.min(w - 1, x + r); k <= end; k++) {
+        v = pick(v, src[y * w + k])
+      }
+      tmp[y * w + x] = v
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let v = tmp[y * w + x]
+      for (let k = Math.max(0, y - r), end = Math.min(h - 1, y + r); k <= end; k++) {
+        v = pick(v, tmp[k * w + x])
+      }
+      out[y * w + x] = v
+    }
+  }
+  return out
+}
+
+/**
+ * Glare-proof ink for short value lines (reward, giver): a white top-hat keeps
+ * only bright strokes thinner than the radius, dropping the soft bloom behind
+ * them, then stretches what is left so faint text becomes solid ink.
+ */
+function tophatEnhance(ctx: CanvasRenderingContext2D, w: number, h: number, radius: number): void {
+  const img = ctx.getImageData(0, 0, w, h)
+  const n = w * h
+  const bright = luminance(img.data, n)
+  const opened = rankFilter(rankFilter(bright, w, h, radius, false), w, h, radius, true)
+  const top = new Float32Array(n)
+  for (let p = 0; p < n; p++) top[p] = Math.max(0, bright[p] - opened[p] - TOPHAT_FLOOR)
+  const sorted = Float32Array.from(top).sort()
+  const span = Math.max(TOPHAT_MIN_SPAN, sorted[Math.floor(TOPHAT_STRETCH_AT * (n - 1))])
+  writeInk(img, (p) => (top[p] / span) * 255)
+  ctx.putImageData(img, 0, 0)
+}
+
+const FLATTEN_FLOOR = 8
+const FLATTEN_GAIN = 3
+const FLATTEN_RADIUS = 0.025
+const TOPHAT_RADIUS = 0.004
+const TOPHAT_FLOOR = 2
+const TOPHAT_STRETCH_AT = 0.99
+const TOPHAT_MIN_SPAN = 24
+const GLARE_PASS_SCALE = 2
 
 /** Hard mask: only blue pixels → black ink on white (isolates max-crate “N SCU”). */
 function blueMaskEnhance(ctx: CanvasRenderingContext2D, w: number, h: number): void {
@@ -298,14 +402,17 @@ export async function cropImageRegion(
   const sh = Math.max(1, Math.min(srcH - sy, Math.floor(r.h * srcH)))
 
   const enhance = opts?.enhance ?? 'none'
+  const glarePass = enhance === 'flatten' || enhance === 'tophat'
   const target =
     opts?.minEdge ??
     (regionId === 'reward' || regionId === 'info' ? 520 : 400)
-  const scale = Math.max(1, target / Math.min(sw, sh))
+  const scale = glarePass
+    ? Math.max(1, (GLARE_PASS_SCALE * 1080) / srcH)
+    : Math.max(1, target / Math.min(sw, sh))
   const dw = Math.max(1, Math.round(sw * scale))
   const dh = Math.max(1, Math.round(sh * scale))
 
-  const smooth = opts?.smooth ?? regionId !== 'reward'
+  const smooth = opts?.smooth ?? (glarePass || regionId !== 'reward')
   const canvas = document.createElement('canvas')
   canvas.width = dw
   canvas.height = dh
@@ -319,6 +426,11 @@ export async function cropImageRegion(
   if (enhance === 'invert' || enhance === 'blue') softEnhance(ctx, dw, dh, enhance)
   else if (enhance === 'ink') whiteInkEnhance(ctx, dw, dh)
   else if (enhance === 'blueMask') blueMaskEnhance(ctx, dw, dh)
+  else if (enhance === 'flatten') {
+    flattenEnhance(ctx, dw, dh, Math.max(4, Math.round(FLATTEN_RADIUS * srcH * scale)))
+  } else if (enhance === 'tophat') {
+    tophatEnhance(ctx, dw, dh, Math.max(2, Math.round(TOPHAT_RADIUS * srcH * scale)))
+  }
 
   return new Promise((resolve, reject) => {
     canvas.toBlob(

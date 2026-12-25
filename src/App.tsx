@@ -136,6 +136,7 @@ import {
   followingDoneIndices,
   groupRouteByLocation,
   labelCustomGroupNames,
+  missionPreviewGroups,
   leadingDoneCount,
   remapActionMarks,
 } from './lib/routeGroups'
@@ -150,11 +151,11 @@ import {
   normalizeCrateSize,
   sortMissionsByCode,
 } from './lib/spread'
+import { surfaceBody } from './lib/bodies'
 import {
   getAllLocations,
   getCatalog,
   getLocation,
-  locationLabel,
 } from './store/catalog'
 import type { HaulType, Mission, OptimizedRoute, PlaceReading, RouteStop } from './types'
 import './App.css'
@@ -294,6 +295,14 @@ function outerWidth(el: HTMLElement): number {
     (parseFloat(cs.marginLeft) || 0) +
     (parseFloat(cs.marginRight) || 0)
   )
+}
+
+function stopPlanLabel(id: string): string {
+  const loc = getLocation(id)
+  if (!loc) return id
+  if (loc.unplaced || id.startsWith('custom-')) return `${loc.shortName} · unlisted`
+  const body = surfaceBody(loc)
+  return body ? `${loc.shortName} · ${body}` : loc.shortName
 }
 
 type StopPack = { sepBefore: boolean[]; breakBefore: boolean[] }
@@ -636,6 +645,13 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [route, missions, placeKey],
   )
+  const planGroups = useMemo(
+    () => labelCustomGroupNames(missionPreviewGroups(missions, startId), missions),
+    // placeKey: unknown stops can land on another body once located.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [missions, startId, placeKey],
+  )
+  const planDone = useMemo(() => new Set<number>(), [])
   const viewOnlyRef = useRef(false)
   const setPlaceReadings = useCallback(
     (missionId: string, stopId: string, readings: PlaceReading[]) => {
@@ -3724,15 +3740,24 @@ export default function App() {
                       />
                       <p className="stops-line stops-compact">
                         <span className="lbl">In</span>
-                        <StopLocationList stops={m.pickups} getName={locationLabel} />
+                        <StopLocationList stops={m.pickups} getName={stopPlanLabel} />
                       </p>
                       <p className="stops-line stops-compact">
                         <span className="lbl">Out</span>
                         <StopLocationList
                           stops={m.dropoffs}
-                          getName={locationLabel}
+                          getName={stopPlanLabel}
                         />
                       </p>
+                      {[...m.pickups, ...m.dropoffs].some(
+                        (s) =>
+                          s.locationId.startsWith('custom-') ||
+                          getLocation(s.locationId)?.unplaced,
+                      ) && (
+                        <p className="mission-stop-warn">
+                          Unlisted stop — locate it on the map after routing
+                        </p>
+                      )}
                       {m.objectives.some((o) => o.loadNote?.trim()) && (
                         <p className="mission-load-note">
                           Load:{' '}
@@ -3846,6 +3871,30 @@ export default function App() {
               </PanelErrorBoundary>
             </div>
           </section>
+          {planGroups.length > 0 && (
+            <section className="panel plan-map-panel">
+              <RouteMap
+                missions={missions}
+                routeGroups={planGroups}
+                startId={startId}
+                step={0}
+                doneGroups={planDone}
+                placeKey={placeKey}
+                prefsKey="sc-hauling-plan-map-ui-v1"
+                title="Plan map"
+                className="plan-map"
+              />
+              <MissingPositions
+                missions={missions}
+                routeGroups={planGroups}
+                startId={startId}
+                step={0}
+                placeKey={placeKey}
+                readOnly={viewOnly}
+                onReadings={setPlaceReadings}
+              />
+            </section>
+          )}
         </aside>
 
         <div className="route-column">
@@ -3958,6 +4007,29 @@ export default function App() {
               actual SCU on site to re-spread remaining cargo across following pickups
               on that mission.
             </p>
+          )}
+
+          {!route && planGroups.length > 0 && (
+            <>
+              <RouteMap
+                missions={missions}
+                routeGroups={planGroups}
+                startId={startId}
+                step={0}
+                doneGroups={planDone}
+                placeKey={placeKey}
+                title="Planned stops"
+              />
+              <MissingPositions
+                missions={missions}
+                routeGroups={planGroups}
+                startId={startId}
+                step={0}
+                placeKey={placeKey}
+                readOnly={viewOnly}
+                onReadings={setPlaceReadings}
+              />
+            </>
           )}
 
           {route && (

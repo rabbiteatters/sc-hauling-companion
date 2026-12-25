@@ -12,7 +12,7 @@ import {
   type HaulMatchContext,
 } from '../store/catalog'
 import { haulScopeOf, locationsShareScope } from './haulScope'
-import type { HaulType, Location, Mission, OcrRegionMap } from '../types'
+import type { HaulType, Location, Mission, OcrRegionId, OcrRegionMap } from '../types'
 import {
   DEFAULT_HAUL_TYPE,
   inferHaulType,
@@ -27,6 +27,7 @@ import {
   pickBestRewardText,
   pickMaxCrateSize,
   reconstructHaulTitle,
+  unwrapObjectiveText,
 } from './ocrEnhance'
 import { createEmptyObjective } from './objectives'
 import {
@@ -89,12 +90,111 @@ async function readRewardRegion(
   }
 
   // Img4 needs sharp; img3 often needs smooth — vote when they only differ by 8↔9
+  const tryTophat = async () => {
+    const blob = await cropImageRegion(bitmap, rect, 'reward', {
+      enhance: 'tophat',
+      minEdge: 480,
+      smooth: true,
+    })
+    try {
+      await worker.setParameters({
+        tessedit_char_whitelist: '0123456789,. ',
+        tessedit_pageseg_mode: PSM.SINGLE_LINE,
+      })
+      const { data } = await worker.recognize(blob)
+      return (data.text ?? '').trim()
+    } finally {
+      await worker.setParameters({
+        tessedit_char_whitelist: '',
+        tessedit_pageseg_mode: PSM.AUTO,
+      })
+    }
+  }
+
+  // Img4 needs sharp; img3 often needs smooth — vote when they only differ by 8↔9.
+  // Tophat recovers the amount when a glare bloom sits on the payout.
   const candidates = [
     await tryCrop('none', false),
     await tryCrop('none', true),
     await tryCrop('ink', false),
+    await tryTophat(),
   ]
   return pickBestRewardText(candidates)
+}
+
+type TessPage = Awaited<ReturnType<TessWorker['recognize']>>['data']
+
+/** Lines Tesseract is fairly sure of — drops glare blotches read as letters. */
+const CONFIDENT_LINE = 60
+
+function pageLines(page: TessPage) {
+  return (page.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines))
+}
+
+/** Letters and digits in confidently read words, weighted by confidence. */
+function readQuality(page: TessPage): number {
+  let score = 0
+  for (const line of pageLines(page)) {
+    for (const w of line.words) {
+      if (w.confidence < CONFIDENT_LINE) continue
+      score += (w.text.replace(/[^\p{L}\p{N}]/gu, '').length * w.confidence) / 100
+    }
+  }
+  return score
+}
+
+/**
+ * Plain crop, then a glare-proof crop; keeps whichever read more text with
+ * confidence. Glare blooms hide whole lines in the plain pass.
+ */
+async function readTextRegion(
+  worker: TessWorker,
+  bitmap: ImageBitmap,
+  rect: Parameters<typeof cropImageRegion>[1],
+  key: OcrRegionId,
+): Promise<string> {
+  const shortLine = key === 'giver'
+  let best = { score: -1, text: '' }
+  for (const enhance of ['none', shortLine ? 'tophat' : 'flatten'] as const) {
+    const blob = await cropImageRegion(bitmap, rect, key, { enhance })
+    const { data } = await worker.recognize(blob, {}, { text: true, blocks: true })
+    const score = readQuality(data)
+    if (score <= best.score) continue
+    const confident = shortLine
+      ? pageLines(data)
+          .filter((l) => l.confidence >= CONFIDENT_LINE)
+          .map((l) => l.text.trim())
+          .join('\n')
+      : ''
+    const text = confident || (data.text ?? '').trim()
+    best = { score, text }
+  }
+  return best.text
+}
+
+/** Full-image read, with a flatten pass when the plain page is thin or unsure. */
+async function readFullImage(
+  worker: TessWorker,
+  file: File | Blob,
+  bitmap: ImageBitmap,
+): Promise<string> {
+  const first = await worker.recognize(file, {}, { text: true, blocks: true })
+  let text = (first.data.text ?? '').trim()
+  let score = readQuality(first.data)
+  if (score >= 80 && text.length >= 80) return text
+  try {
+    const blob = await cropImageRegion(
+      bitmap,
+      { x: 0, y: 0, w: 1, h: 1 },
+      undefined,
+      { enhance: 'flatten' },
+    )
+    const again = await worker.recognize(blob, {}, { text: true, blocks: true })
+    if (readQuality(again.data) > score) text = (again.data.text ?? '').trim()
+  } catch {
+    // Keep the plain full-image read.
+  }
+  return text
 }
 
 async function ocrDigitsScu(worker: TessWorker, blob: Blob): Promise<string> {
@@ -118,13 +218,17 @@ async function readInfoRegion(
   bitmap: ImageBitmap,
   rect: Parameters<typeof cropImageRegion>[1],
 ): Promise<{ display: string; plain: string; blue: string; mask: string; blob: string }> {
-  const recognize = async (enhance: 'none' | 'blue' | 'blueMask', minEdge: number) => {
+  const recognize = async (
+    enhance: 'none' | 'flatten' | 'blue' | 'blueMask',
+    minEdge: number,
+  ) => {
     const crop = await cropImageRegion(bitmap, rect, 'info', { enhance, minEdge })
     const { data } = await worker.recognize(crop)
     return (data.text ?? '').trim()
   }
 
   const plain = await recognize('none', 560)
+  const flatten = await recognize('flatten', 560)
   const blue = await recognize('blue', 560)
   const mask = await recognize('blueMask', 640)
 
@@ -143,8 +247,10 @@ async function readInfoRegion(
         ? blobText
         : /\d\s*scu/i.test(blue)
           ? blue
-          : plain || blue || mask || blobText
-  return { display, plain, blue, mask, blob: blobText }
+          : /\d\s*scu/i.test(flatten)
+            ? flatten
+            : plain || flatten || blue || mask || blobText
+  return { display, plain: plain || flatten, blue, mask, blob: blobText }
 }
 
 export async function readMissionImage(
@@ -191,8 +297,7 @@ export async function readMissionImage(
     phaseIndex = 0
     phaseLabel = 'Reading image…'
     report(0)
-    const fullResult = await worker.recognize(file)
-    const fullText = (fullResult.data.text ?? '').trim()
+    const fullText = await readFullImage(worker, file, bitmap)
     texts.full = fullText
 
     // Extra info texts for crate 4↔8 voting (not shown separately in preview)
@@ -218,9 +323,7 @@ export async function readMissionImage(
           infoMask = info.mask
           infoBlob = info.blob
         } else {
-          const blob = await cropImageRegion(bitmap, map[key], key)
-          const { data } = await worker.recognize(blob)
-          texts[key] = (data.text ?? '').trim()
+          texts[key] = await readTextRegion(worker, bitmap, map[key], key)
         }
       } catch {
         texts[key] = ''
@@ -296,7 +399,7 @@ export function parseRegionTexts(
 }
 
 export function parseMissionText(text: string): Mission[] {
-  const cleaned = text.replace(/\r/g, '\n')
+  const cleaned = unwrapObjectiveText(text.replace(/\r/g, '\n'))
   const stellar = parseStellarHaul(cleaned)
   if (stellar) return [stellar]
 
@@ -333,15 +436,15 @@ function alignTitleDestination(
 
 /** Prefer objectives crop when it has Deliver; otherwise full image. */
 function objectivesText(regions: OcrRegionTexts | undefined, text: string): string {
-  const full = regions?.full?.trim() || text
-  const obj = regions?.objectives?.trim() || ''
+  const full = unwrapObjectiveText(regions?.full?.trim() || text)
+  const obj = unwrapObjectiveText(regions?.objectives?.trim() || '')
   if (obj.length >= 24 && /del[il1]ver|\d+\s*\/\s*\d+\s*scu/i.test(obj)) return obj
-  return full || obj || text
+  return full || obj || unwrapObjectiveText(text)
 }
 
 /** Objectives crop only — used for Nyx duplicate detection. */
 function objectivesCropOnly(regions: OcrRegionTexts | undefined): string {
-  return regions?.objectives?.trim() || ''
+  return unwrapObjectiveText(regions?.objectives?.trim() || '')
 }
 
 function cleanPlaceRaw(raw: string): string {
@@ -467,6 +570,7 @@ function findPickupsInText(
   // Last resort: catalog names mentioned in objectives (excluding dropoffs) — no Nyx
   if (!pickupIds.length) {
     const lower = objText.toLowerCase()
+    const hits: { id: string; len: number }[] = []
     for (const loc of getAllLocations()) {
       if (dropSet.has(loc.id)) continue
       if (
@@ -477,13 +581,16 @@ function findPickupsInText(
         continue
       }
       const names = [loc.shortName, loc.name, ...(loc.aliases ?? [])]
+      let bestLen = 0
       for (const name of names) {
-        if (!name || name.length < 4) continue
-        if (lower.includes(name.toLowerCase())) {
-          if (!pickupIds.includes(loc.id)) pickupIds.push(loc.id)
-          break
-        }
+        if (!name || name.length < 5) continue
+        if (lower.includes(name.toLowerCase()) && name.length > bestLen) bestLen = name.length
       }
+      if (bestLen) hits.push({ id: loc.id, len: bestLen })
+    }
+    hits.sort((a, b) => b.len - a.len)
+    for (const hit of hits) {
+      if (!pickupIds.includes(hit.id)) pickupIds.push(hit.id)
       if (pickupIds.length >= 6) break
     }
   }
@@ -496,7 +603,7 @@ function parseStellarHaul(
   regions?: OcrRegionTexts,
   infoExtra?: InfoOcrExtra,
 ): Mission | null {
-  const fullFallback = regions?.full?.trim() || text
+  const fullFallback = unwrapObjectiveText(regions?.full?.trim() || text)
   const objText = objectivesText(regions, text)
   const titleText = regions?.title?.trim() || ''
   const rewardText = regions?.reward?.trim() || ''

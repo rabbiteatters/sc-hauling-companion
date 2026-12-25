@@ -17,6 +17,7 @@ import {
   formatBoxList,
   scuToBoxes,
 } from '../lib/spread'
+import { surfaceBody } from '../lib/bodies'
 import { exteriorElevatorNote, getLocation } from '../store/catalog'
 import type { Mission, OptimizedRoute, RouteLocationGroup, RouteStop } from '../types'
 
@@ -99,6 +100,7 @@ export function RouteSummary({
         holdAfter: 0,
         remainingLoad: 0,
         remainingDistance: 0,
+        remainingApprox: false,
         legDistance: 0,
       }
     }
@@ -109,9 +111,11 @@ export function RouteSummary({
     const holdAfter = current.actions[current.actions.length - 1]?.cargoAfter ?? 0
     let remainingLoad = 0
     let remainingDistance = 0
+    let remainingApprox = false
     for (let i = safeStep + 1; i < groups.length; i++) {
       remainingLoad += groups[i].totalLoad
       remainingDistance += groups[i].legDistance
+      if (groups[i].approx) remainingApprox = true
     }
     return {
       loads,
@@ -121,6 +125,7 @@ export function RouteSummary({
       holdAfter,
       remainingLoad,
       remainingDistance,
+      remainingApprox,
       legDistance: current.legDistance,
     }
   }, [current, groups, safeStep])
@@ -205,6 +210,11 @@ export function RouteSummary({
                 </button>
               </span>
             </span>
+            {current && getLocation(current.locationId) && (
+              <span className="route-step-body">
+                {surfaceBody(getLocation(current.locationId)!)}
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -351,6 +361,9 @@ export function RouteSummary({
                     {nextGroup && <ElevatorNote locationId={nextGroup.locationId} />}
                   </div>
                   <strong>{nextGroup?.locationName ?? (groups.length ? 'Done' : '—')}</strong>
+                  {nextGroup && getLocation(nextGroup.locationId) && (
+                    <p className="route-step-sub">{surfaceBody(getLocation(nextGroup.locationId)!)}</p>
+                  )}
                   {nextGroup && nextGroup.legDistance > 0 && (
                     <p className="route-step-sub">leg {formatApproxDistance(nextGroup.legDistance, nextGroup.approx)}</p>
                   )}
@@ -390,7 +403,7 @@ export function RouteSummary({
                       {stopsLeft} stop{stopsLeft === 1 ? '' : 's'}
                     </strong>
                   </span>
-                  <strong>{formatApproxDistance(stepStats.remainingDistance, groups.slice(safeStep + 1).some((g) => g.approx))}</strong>
+                  <strong>{formatApproxDistance(stepStats.remainingDistance, stepStats.remainingApprox)}</strong>
                 </div>
                 {stopsLeft > 0 && (
                   <ul className="route-step-remain">

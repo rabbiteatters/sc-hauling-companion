@@ -1,7 +1,7 @@
 import { stopIsAutoBalance } from './objectives'
-import { getLocation, isCustomLocationId, parseCustomLocationId } from '../store/catalog'
+import { distanceBetween, getLocation, isCustomLocationId, parseCustomLocationId } from '../store/catalog'
 import type { Mission, MissionObjective, OptimizedRoute, RouteLocationGroup, RouteStop } from '../types'
-import { boxesForPickup, scuToBoxes } from './spread'
+import { boxesForPickup, isMissionEnabled, scuToBoxes } from './spread'
 
 const isUnplaced = (id: string) => getLocation(id)?.unplaced === true
 
@@ -30,6 +30,58 @@ export function groupRouteByLocation(stops: RouteStop[]): RouteLocationGroup[] {
     }
   }
 
+  return groups
+}
+
+/** Mission-list order of enabled stops, used to draw the plan map before a route exists. */
+export function missionPreviewGroups(missions: Mission[], startId: string): RouteLocationGroup[] {
+  const groups: RouteLocationGroup[] = []
+  let prevId = startId
+
+  const push = (mission: Mission, locationId: string, kind: 'pickup' | 'dropoff', scu: number) => {
+    const loc = getLocation(locationId)
+    const name = loc?.shortName ?? locationId
+    const last = groups[groups.length - 1]
+    const action: RouteStop = {
+      missionId: mission.id,
+      missionName: mission.name,
+      kind,
+      locationId,
+      locationName: name,
+      cargoDelta: kind === 'pickup' ? scu : -scu,
+      cargoAfter: 0,
+      legDistance: 0,
+      trip: 1,
+      commodity: mission.commodity,
+    }
+    if (last && last.locationId === locationId) {
+      last.actions.push(action)
+      if (kind === 'pickup') last.totalLoad += scu
+      else last.totalDrop += scu
+      return
+    }
+    const prev = getLocation(prevId)
+    const approx = Boolean(loc?.unplaced || prev?.unplaced)
+    const legDistance =
+      prev && loc && !prev.unplaced && !loc.unplaced ? distanceBetween(prev, loc) : 0
+    groups.push({
+      locationId,
+      locationName: name,
+      trip: 1,
+      legDistance,
+      ...(approx ? { approx } : {}),
+      actions: [action],
+      totalLoad: kind === 'pickup' ? scu : 0,
+      totalDrop: kind === 'dropoff' ? scu : 0,
+    })
+    prevId = locationId
+  }
+
+  for (const mission of missions) {
+    if (!isMissionEnabled(mission)) continue
+    for (const stop of mission.pickups) push(mission, stop.locationId, 'pickup', stop.scu)
+    for (const stop of mission.dropoffs) push(mission, stop.locationId, 'dropoff', stop.scu)
+  }
   return groups
 }
 

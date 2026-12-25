@@ -3717,6 +3717,29 @@ button.danger {
   color: var(--mint);
 }
 
+.route-step-body {
+  display: block;
+  margin-top: 0.08rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+
+.mission-stop-warn {
+  margin: 0.2rem 0 0;
+  font-size: 0.72rem;
+  color: var(--amber);
+}
+
+.plan-map-panel {
+  padding: 0.55rem 0.7rem 0.7rem;
+}
+
+.plan-map .map-stage {
+  height: min(42vh, 360px);
+  min-height: 240px;
+}
+
 .route-step-current-title strong {
   font-size: 1.35rem;
   line-height: 1.15;

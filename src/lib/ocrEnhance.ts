@@ -306,6 +306,39 @@ function normalizeDeliverText(objText: string): string {
     .replace(/\b[oO]\s*\/\s*(\d+)/g, '0/$1')
 }
 
+/**
+ * Join OCR lines that wrapped mid-objective so Collect/Deliver still parse.
+ * Wrapped Nyx I names otherwise stop at the first line.
+ */
+export function unwrapObjectiveText(text: string): string {
+  const lines = text.replace(/\r/g, '\n').split('\n')
+  const out: string[] = []
+  const startsNew = (line: string) =>
+    /^(?:del[il1]ver|col+ect|pick(?:\s|-)?up|drop(?:\s|-)?off|freight\s+elevator|reward|max(?:imum)?|auec)\b/i.test(
+      line,
+    )
+
+  for (const raw of lines) {
+    const line = raw.replace(/\u00A0/g, ' ').trim()
+    if (!line) {
+      out.push('')
+      continue
+    }
+    const prev = out[out.length - 1]
+    const incomplete =
+      Boolean(prev) &&
+      (/[/-]\s*$/.test(prev) ||
+        /\b(?:to|from|of)\s*$/i.test(prev) ||
+        (/\b(?:del[il1]ver|col+ect)\b/i.test(prev) && !/\b(?:to|from)\s+\S/i.test(prev)))
+    if (prev && incomplete && !startsNew(line)) {
+      out[out.length - 1] = `${prev} ${line}`
+    } else {
+      out.push(line)
+    }
+  }
+  return out.join('\n')
+}
+
 export type DeliverLine = {
   totalScu: number
   commodity: string
@@ -315,7 +348,7 @@ export type DeliverLine = {
 
 /** All “Deliver 0/N SCU of X to Y” lines (OCR-tolerant), in document order. */
 export function parseAllDeliverLines(objText: string): DeliverLine[] {
-  const text = normalizeDeliverText(objText)
+  const text = unwrapObjectiveText(normalizeDeliverText(objText))
   const out: DeliverLine[] = []
   const seen = new Set<number>()
 

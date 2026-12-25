@@ -19,7 +19,7 @@ const MAX_READINGS = 12
 const ROUGH_KM = 2
 
 const formatKm = (km: number) => `${km < 10 ? km.toFixed(1) : Math.round(km)} km`
-const PREFS_KEY = 'sc-hauling-map-ui-v1'
+const PREFS_KEY = 'sc-hauling-map-ui-v2'
 
 interface MapPrefs {
   open: boolean
@@ -27,10 +27,10 @@ interface MapPrefs {
   legs: boolean
 }
 
-function loadPrefs(): MapPrefs {
-  const fallback = { open: false, names: true, legs: true }
+function loadPrefs(prefsKey: string, defaultOpen: boolean): MapPrefs {
+  const fallback = { open: defaultOpen, names: true, legs: true }
   try {
-    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<MapPrefs>
+    const raw = JSON.parse(localStorage.getItem(prefsKey) ?? '{}') as Partial<MapPrefs>
     return {
       open: typeof raw.open === 'boolean' ? raw.open : fallback.open,
       names: typeof raw.names === 'boolean' ? raw.names : fallback.names,
@@ -61,8 +61,17 @@ export function RouteMap({
   step,
   doneGroups,
   placeKey,
-}: Omit<Props, 'readOnly' | 'onReadings'>) {
-  const [prefs, setPrefs] = useState(loadPrefs)
+  prefsKey = PREFS_KEY,
+  defaultOpen = true,
+  title = 'Map',
+  className = '',
+}: Omit<Props, 'readOnly' | 'onReadings'> & {
+  prefsKey?: string
+  defaultOpen?: boolean
+  title?: string
+  className?: string
+}) {
+  const [prefs, setPrefs] = useState(() => loadPrefs(prefsKey, defaultOpen))
   const [picked, setPicked] = useState<string | null>(null)
   const [focus, setFocus] = useState<MapFocus>({ mode: 'stop', nonce: 0 })
   const [travel, setTravel] = useState<MapTravel | null>(null)
@@ -71,11 +80,11 @@ export function RouteMap({
 
   useEffect(() => {
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs))
+      localStorage.setItem(prefsKey, JSON.stringify(prefs))
     } catch {
       // Private mode: keep the choice for this visit only.
     }
-  }, [prefs])
+  }, [prefs, prefsKey])
 
   const bodies = useMemo(
     () => mapBodies(routeGroups, startId),
@@ -147,7 +156,7 @@ export function RouteMap({
   const toggle = (key: keyof MapPrefs) => setPrefs((p) => ({ ...p, [key]: !p[key] }))
 
   return (
-    <div className={`route-details route-map${prefs.open ? '' : ' collapsed'}`}>
+    <div className={`route-details route-map${className ? ` ${className}` : ''}${prefs.open ? '' : ' collapsed'}`}>
       <div
         className="route-details-bar collapse-bar"
         role="button"
@@ -163,7 +172,7 @@ export function RouteMap({
         }}
       >
         <span className="collapse-title">
-          {prefs.open ? 'Map' : `Map · ${viewName}`}
+          {prefs.open ? title : `${title} · ${viewName}`}
           {unlocated > 0 && (
             <span className="map-unlocated" title="Stops not located yet">
               {' · '}

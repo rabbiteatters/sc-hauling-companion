@@ -279,6 +279,11 @@ function locationFitsHaul(loc: Location, match?: HaulMatchContext): boolean {
   return match.anchors.every((anchor) => locationsShareScope(anchor, loc, match.scope))
 }
 
+function siteCodeIn(raw: string): string | undefined {
+  const m = raw.match(/\b([A-Za-z]{2,5}-\d{1,4}|[A-Z]{2,4}\d{2,4})\b/)
+  return m?.[1]?.toLowerCase().replace(/-/g, '')
+}
+
 export function findAllLocationsByName(
   raw: string,
   match?: HaulMatchContext,
@@ -286,14 +291,20 @@ export function findAllLocationsByName(
   const q = normalize(raw)
   if (!q) return []
   const allowGateways = /gateway|jump|nyx\s+gate/i.test(raw)
+  const code = siteCodeIn(raw)
 
   const exact: Location[] = []
+  const coded: Location[] = []
   const fuzzy: { loc: Location; score: number }[] = []
 
   for (const loc of getAllLocations()) {
     if (loc.id.startsWith('custom-')) continue
     if (!allowGateways && isGateway(loc)) continue
     const names = [loc.name, loc.shortName, loc.id.replace(/-/g, ' '), ...(loc.aliases ?? [])]
+    if (code) {
+      const hay = names.map((n) => n.toLowerCase().replace(/[^a-z0-9]+/g, '')).join(' ')
+      if (hay.includes(code)) coded.push(loc)
+    }
     let locExact = false
     let bestFuzzy = 0
     for (const name of names) {
@@ -307,7 +318,10 @@ export function findAllLocationsByName(
       }
       // Require the query to be at least as specific as a short name fragment
       if (n.length < 5 && q !== n) continue
-      if (q.includes(n) || n.includes(q)) {
+      const queryHasName = q.includes(n)
+      // “Hub” must not swallow every Nyx I site whose name ends in Hub.
+      const nameHasQuery = n.includes(q) && (q.length >= 8 || q.length / n.length >= 0.75)
+      if (queryHasName || nameHasQuery) {
         const score =
           Math.min(q.length, n.length) / Math.max(q.length, n.length) + n.length / 1000
         if (score > bestFuzzy) bestFuzzy = score
@@ -317,9 +331,15 @@ export function findAllLocationsByName(
     else if (bestFuzzy >= 0.55) fuzzy.push({ loc, score: bestFuzzy })
   }
 
-  const ranked = exact.length
-    ? exact
-    : fuzzy.sort((a, b) => b.score - a.score).map((f) => f.loc)
+  let ranked: Location[]
+  if (exact.length) ranked = exact
+  else if (coded.length === 1) ranked = coded
+  else {
+    fuzzy.sort((a, b) => b.score - a.score)
+    // Two Nyx I sites with nearly the same OCR score should not silently pick the first.
+    if (fuzzy.length >= 2 && fuzzy[0].score - fuzzy[1].score < 0.04) ranked = []
+    else ranked = fuzzy.map((f) => f.loc)
+  }
   if (!match) return ranked
   return ranked.filter((loc) => locationFitsHaul(loc, match))
 }
