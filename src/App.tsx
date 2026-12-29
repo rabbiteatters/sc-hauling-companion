@@ -15,6 +15,7 @@ import {
   type OcrBatchItem,
 } from './components/MissionModal'
 import { RouteSummary } from './components/RouteSummary'
+import { MissionPopup } from './components/MissionPopup'
 import { MissingPositions, RouteMap } from './components/RouteMap'
 import { PanelErrorBoundary } from './components/PanelErrorBoundary'
 import { FieldClearButton } from './components/FieldClearButton'
@@ -132,6 +133,8 @@ import {
   actionKeysForGroups,
   actionMarkKey,
   completedMissionIds,
+  contractSummary,
+  missionTagStates,
   fullyDoneGroupIndexes,
   followingDoneIndices,
   groupRouteByLocation,
@@ -551,11 +554,13 @@ function MissionPriorityTags({
   typeLabel,
   sharedKeys,
   onLayout,
+  onOpen,
 }: {
   mission: Mission
   typeLabel: (t: HaulType) => string
   sharedKeys: MissionTagKey[]
   onLayout: (missionId: string, layout: MissionTagLayout | null) => void
+  onOpen: (missionId: string) => void
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const measureRef = useRef<HTMLDivElement>(null)
@@ -604,12 +609,15 @@ function MissionPriorityTags({
       </div>
       <div className="mission-meta-track">
         {visible.map((c) => (
-          <span
+          <button
             key={c.key}
+            type="button"
             className={`tag${c.key === 'scu' ? ' mission-scu-tag' : ''}`}
+            onClick={() => onOpen(mission.id)}
+            aria-label={`Open mission ${mission.code}: ${c.label}`}
           >
             {c.label}
-          </span>
+          </button>
         ))}
       </div>
     </div>
@@ -681,6 +689,16 @@ export default function App() {
   )
   const [routeRearrange, setRouteRearrange] = useState(false)
   const [routeStep, setRouteStep] = useState(storedRoute?.step ?? 0)
+  const [missionPopupId, setMissionPopupId] = useState<string | null>(null)
+  const closeMissionPopup = useCallback(() => setMissionPopupId(null), [])
+  const routeMissionTags = useMemo(() => {
+    if (!route) return []
+    const listed = route.selectedMissionIds.flatMap((id) => {
+      const mission = missions.find((item) => item.id === id)
+      return mission ? [{ id, code: mission.code }] : []
+    })
+    return missionTagStates(routeGroups, doneActions, listed, routeStep)
+  }, [route, routeGroups, doneActions, routeStep, missions])
   const [shareGate, setShareGate] = useState<'wait' | 'done'>(
     openingShare ? 'wait' : 'done',
   )
@@ -2901,7 +2919,7 @@ export default function App() {
     }
 
     try {
-      const { text, missions: found, regions } = await readMissionImage(file, (p) => {
+      const { text, missions: found, regions, crops } = await readMissionImage(file, (p) => {
         if (ocrCancelRef.current) return
         setOcrStatus(p.status)
         setOcrProgress(p.progress)
@@ -2924,6 +2942,7 @@ export default function App() {
                 ? {
                     missions: coded,
                     regions,
+                    crops,
                     text,
                     imageUrl,
                     source: file,
@@ -2941,6 +2960,7 @@ export default function App() {
           {
             missions: codeMissions(found, { applyToMissionId }),
             regions,
+            crops,
             text,
             imageUrl,
             source: file,
@@ -3025,7 +3045,7 @@ export default function App() {
         const url = URL.createObjectURL(file)
         setOcrStatus(`Scanning ${i + 1} of ${images.length}…`)
         setOcrProgress(i / images.length)
-        const { text, missions: found, regions } = await readMissionImage(file, (p) => {
+        const { text, missions: found, regions, crops } = await readMissionImage(file, (p) => {
           if (ocrCancelRef.current) return
           setOcrStatus(`Scanning ${i + 1} of ${images.length}… ${p.status}`)
           setOcrProgress((i + p.progress) / images.length)
@@ -3044,7 +3064,7 @@ export default function App() {
           }
           const items = [
             ...prev.items,
-            { missions: coded, regions, text, imageUrl: url, source: file },
+            { missions: coded, regions, crops, text, imageUrl: url, source: file },
           ]
           return {
             ...prev,
@@ -3726,7 +3746,14 @@ export default function App() {
                     </label>
                     <div className="mission-main">
                       <div className="mission-title-row">
-                        <span className="mission-code">{m.code}</span>
+                        <button
+                          type="button"
+                          className="mission-code"
+                          onClick={() => setMissionPopupId(m.id)}
+                          aria-label={`Open mission ${m.code}`}
+                        >
+                          {m.code}
+                        </button>
                         {finished && (
                           <span className="tag mission-done-tag">Completed</span>
                         )}
@@ -3737,6 +3764,7 @@ export default function App() {
                         typeLabel={typeLabel}
                         sharedKeys={sharedMissionTagKeys}
                         onLayout={onMissionTagLayout}
+                        onOpen={setMissionPopupId}
                       />
                       <p className="stops-line stops-compact">
                         <span className="lbl">In</span>
@@ -3903,6 +3931,34 @@ export default function App() {
           <div className="panel-head route-summary-head">
             <div className="route-summary-title-row">
               <h2>Route summary</h2>
+              {routeMissionTags.length > 0 && (
+                <div className="route-mission-tags" aria-label="Missions on this route">
+                  {routeMissionTags.map((tag) => {
+                    const mission = missions.find((item) => item.id === tag.id)
+                    if (!mission) return null
+                    const state = tag.done
+                      ? 'completed'
+                      : tag.current
+                        ? 'track for this stop'
+                        : tag.next
+                          ? 'track for the next stop'
+                          : ''
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        className={`mission-code${tag.done ? ' is-done' : ''}${tag.here ? ' is-here' : ''}${tag.current ? ' is-current' : ''}${tag.next ? ' is-next' : ''}`}
+                        onClick={() => setMissionPopupId(tag.id)}
+                        aria-current={tag.current ? 'true' : undefined}
+                        aria-label={`Open mission ${mission.code}${state ? `, ${state}` : ''}`}
+                        title={[contractSummary(mission), state].filter(Boolean).join(' · ')}
+                      >
+                        {mission.code}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
               <div className="route-status-tags">
                 {liveRole && (
                   <span
@@ -4053,6 +4109,7 @@ export default function App() {
               onLoadNote={setCargoLoadNote}
               readOnly={viewOnly}
               limited={liveRole === 'run'}
+              onOpenMission={setMissionPopupId}
               map={
                 <RouteMap
                   missions={missions}
@@ -5051,6 +5108,28 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {!modalStep &&
+        missions
+          .filter((m) => m.id === missionPopupId)
+          .map((m) => (
+            <MissionPopup
+              key={m.id}
+              mission={m}
+              groups={routeGroups}
+              doneActions={doneActions}
+              completed={finishedMissionIds.has(m.id)}
+              readOnly={viewOnly}
+              canEdit={!lockPlan}
+              onToggleAction={toggleRouteAction}
+              onEdit={() => {
+                closeMissionPopup()
+                setEditingMissionId(m.id)
+                setModalStep('edit')
+              }}
+              onClose={closeMissionPopup}
+            />
+          ))}
 
       {modalStep && (
         <MissionModal

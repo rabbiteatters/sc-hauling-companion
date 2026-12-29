@@ -1,6 +1,13 @@
 import { stopIsAutoBalance } from './objectives'
 import { distanceBetween, getLocation, isCustomLocationId, parseCustomLocationId } from '../store/catalog'
-import type { Mission, MissionObjective, OptimizedRoute, RouteLocationGroup, RouteStop } from '../types'
+import type {
+  Mission,
+  MissionObjective,
+  OptimizedRoute,
+  RouteLocationGroup,
+  RouteStop,
+  StopKind,
+} from '../types'
 import { boxesForPickup, isMissionEnabled, scuToBoxes } from './spread'
 
 const isUnplaced = (id: string) => getLocation(id)?.unplaced === true
@@ -261,6 +268,133 @@ export function followingDoneIndices(
     if (i > currentStep && i >= 0 && i < groupCount) chosen.add(i)
   }
   return [...chosen].sort((a, b) => a - b)
+}
+
+export interface MissionTagState {
+  id: string
+  done: boolean
+  /** Has cargo at the stop the route is on. */
+  here: boolean
+  /** Mission to track at the stop the route is on. */
+  current: boolean
+  /** Mission to track at the following stop. */
+  next: boolean
+}
+
+/** A contract whose marker can point at a stop right now. */
+export interface TrackChoice {
+  missionId: string
+  kind: 'pickup' | 'dropoff' | 'both'
+  /** This stop is the mission's next open action on the route. */
+  nextForMission: boolean
+}
+
+export interface TrackSuggestion {
+  /** Best contract to track, or null when nothing here can be tracked yet. */
+  primary: TrackChoice | null
+  /** Other contracts that also have an active marker at this stop. */
+  also: TrackChoice[]
+  /** Contracts with work here whose marker still points at an earlier pickup. */
+  waiting: TrackChoice[]
+}
+
+/**
+ * Which contract to track so the HUD shows this stop.
+ * A delivery marker only appears after that contract's pickups are marked done.
+ */
+export function suggestTrackForStop(
+  groups: readonly { actions: readonly { missionId: string; kind: StopKind }[] }[],
+  marks: ReadonlySet<string>,
+  groupIndex: number,
+): TrackSuggestion {
+  const group = groups[groupIndex]
+  if (!group) return { primary: null, also: [], waiting: [] }
+
+  const pickupOpen = new Set<string>()
+  const nextOpenGroup = new Map<string, number>()
+  groups.forEach((visit, index) => {
+    visit.actions.forEach((action, actionIndex) => {
+      if (!action.missionId || marks.has(actionMarkKey(index, actionIndex))) return
+      if (action.kind === 'pickup') pickupOpen.add(action.missionId)
+      if (!nextOpenGroup.has(action.missionId)) nextOpenGroup.set(action.missionId, index)
+    })
+  })
+
+  const openKinds = new Map<string, Set<StopKind>>()
+  group.actions.forEach((action, actionIndex) => {
+    if (!action.missionId || marks.has(actionMarkKey(groupIndex, actionIndex))) return
+    const kinds = openKinds.get(action.missionId) ?? new Set<StopKind>()
+    openKinds.set(action.missionId, kinds.add(action.kind))
+  })
+
+  const ready: TrackChoice[] = []
+  const waiting: TrackChoice[] = []
+  for (const [missionId, kinds] of openKinds) {
+    const pickupHere = kinds.has('pickup')
+    const dropoffReady = kinds.has('dropoff') && !pickupOpen.has(missionId)
+    const choice: TrackChoice = {
+      missionId,
+      kind: pickupHere && dropoffReady ? 'both' : pickupHere ? 'pickup' : 'dropoff',
+      nextForMission: nextOpenGroup.get(missionId) === groupIndex,
+    }
+    if (pickupHere || dropoffReady) ready.push(choice)
+    else waiting.push(choice)
+  }
+
+  ready.sort((a, b) => Number(b.nextForMission) - Number(a.nextForMission))
+
+  return { primary: ready[0] ?? null, also: ready.slice(1), waiting }
+}
+
+/** Mission tags in code order, flagged for the current and next stops. */
+export function missionTagStates(
+  groups: readonly { actions: readonly { missionId: string; kind: StopKind }[] }[],
+  marks: ReadonlySet<string>,
+  missions: readonly { id: string; code: string }[],
+  step: number,
+): MissionTagState[] {
+  const done = completedMissionIds(groups, marks)
+  const safeStep = Math.min(Math.max(0, step), Math.max(0, groups.length - 1))
+  const hereIds = new Set((groups[safeStep]?.actions ?? []).map((action) => action.missionId))
+  const trackAt = (index: number) => {
+    const suggestion = suggestTrackForStop(groups, marks, index)
+    return suggestion.primary?.missionId ?? suggestion.waiting[0]?.missionId
+  }
+  const currentId = trackAt(safeStep)
+  const nextId = trackAt(safeStep + 1)
+
+  return [...missions]
+    .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
+    .map(({ id }) => {
+      const finished = done.has(id)
+      const current = !finished && id === currentId
+      return {
+        id,
+        done: finished,
+        here: hereIds.has(id),
+        current,
+        next: !finished && !current && id === nextId,
+      }
+    })
+}
+
+/**
+ * How to find this contract in the game's list, which shows size and reward
+ * rather than our C01 codes. The pickup tells identical contracts apart.
+ */
+export function contractSummary(mission: Mission): string {
+  const size = /Small|Medium|Large/.exec(mission.haulType)?.[0]
+  const reward = mission.rewardAuec
+    ? mission.rewardAuec >= 1000
+      ? `${Math.round(mission.rewardAuec / 1000)}k`
+      : `${mission.rewardAuec} aUEC`
+    : ''
+  const pickups = [
+    ...new Set(mission.pickups.map((p) => missionCustomStopLabel(mission, p.locationId))),
+  ]
+  return [size && `${size} haul`, reward, pickups.length && `pickup ${pickups.join(', ')}`]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 function loadNoteFor(mission: Mission | undefined, commodity?: string): string {

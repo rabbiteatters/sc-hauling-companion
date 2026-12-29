@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import type { CommodityInfo } from '../api/uex'
 import { locationsAllowedForHaul } from '../lib/haulScope'
 import { MAX_HAUL_STOPS, reconcileHaulStops } from '../lib/haulTypes'
@@ -10,6 +10,7 @@ import {
   missionTotalScu,
   moveObjective,
   objectiveLoadBalance,
+  groupObjectiveIndexes,
   objectiveSummaryLine,
   setObjectiveStopScu,
   setObjectiveTotal,
@@ -56,6 +57,7 @@ export function ObjectivesEditor({
     scopeAnchors,
   )
 
+  const objectiveGroups = groupObjectiveIndexes(list)
   const [reorderUnlocked, setReorderUnlocked] = useState(false)
   const [expandedId, setExpandedId] = useState<string | null>(list[0]?.id ?? null)
   const [noteOpen, setNoteOpen] = useState<Record<string, boolean>>({})
@@ -169,6 +171,9 @@ export function ObjectivesEditor({
 
       <div className="objectives-list">
         {list.map((obj, index) => {
+          const group = objectiveGroups.find((g) => g.includes(index))
+          const groupHead = group && group.length > 1 && group[0] === index ? group : null
+          const grouped = Boolean(group && group.length > 1)
           const expanded = expandedId === obj.id
           const balance = objectiveLoadBalance(obj)
           const pickupIds = obj.pickups.map((p) => p.locationId)
@@ -176,9 +181,14 @@ export function ObjectivesEditor({
           const deltaChips = buildDeltaChips(balance)
 
           return (
+            <Fragment key={obj.id}>
+            {groupHead && (
+              <p className="objective-group-head">
+                {objectiveGroupLabel(groupHead.map((i) => list[i]))}
+              </p>
+            )}
             <section
-              key={obj.id}
-              className={`panel collapsible objective-panel${expanded ? '' : ' collapsed'}${balance.mismatch ? ' has-mismatch' : ''}`}
+              className={`panel collapsible objective-panel${grouped ? ' is-grouped' : ''}${expanded ? '' : ' collapsed'}${balance.mismatch ? ' has-mismatch' : ''}`}
             >
               <div
                 className="panel-head collapse-bar objective-collapse-bar"
@@ -497,11 +507,25 @@ export function ObjectivesEditor({
                 </div>
               ) : null}
             </section>
+            </Fragment>
           )
         })}
       </div>
     </section>
   )
+}
+
+/** "Iron · from Area18", or "Area18 → Baijini Point" when the commodities differ. */
+function objectiveGroupLabel(group: DraftObjective[]): string {
+  const commodities = [...new Set(group.map((o) => o.commodity.trim()).filter(Boolean))]
+  const pickups = [...new Set(group.flatMap((o) => o.pickups.map((p) => locationLabel(p.locationId))))]
+  const dropoffs = [...new Set(group.flatMap((o) => o.dropoffs.map((d) => locationLabel(d.locationId))))]
+  const scu = group.reduce((sum, o) => sum + o.totalScu, 0)
+  const route =
+    commodities.length === 1
+      ? `${commodities[0]} · ${pickups.length === 1 ? `from ${pickups[0]}` : `to ${dropoffs.join(', ')}`}`
+      : `${pickups.join(', ')} → ${dropoffs.join(', ')}`
+  return `${route} · ${group.length} objectives · ${scu} SCU`
 }
 
 function buildDeltaChips(balance: ReturnType<typeof objectiveLoadBalance>): {

@@ -280,8 +280,74 @@ function locationFitsHaul(loc: Location, match?: HaulMatchContext): boolean {
 }
 
 function siteCodeIn(raw: string): string | undefined {
-  const m = raw.match(/\b([A-Za-z]{2,5}-\d{1,4}|[A-Z]{2,4}\d{2,4})\b/)
-  return m?.[1]?.toLowerCase().replace(/-/g, '')
+  const upper = raw.toUpperCase()
+  const dashed = upper.match(/\b([A-Z]{2,5}-\d{1,4})\b/)
+  if (dashed) return dashed[1].toLowerCase().replace(/-/g, '')
+  // Outpost codes mix letters and digits: W9IG05, R1YW67, J6IT41.
+  for (const m of upper.matchAll(/\b([A-Z0-9]{5,8})\b/g)) {
+    const token = m[1]
+    if (/[A-Z]/.test(token) && /\d/.test(token)) return token.toLowerCase()
+  }
+  return undefined
+}
+
+function locationSiteCode(loc: Location): string | undefined {
+  for (const name of [loc.shortName, loc.name, ...(loc.aliases ?? [])]) {
+    const code = siteCodeIn(name)
+    if (code) return code
+  }
+  return undefined
+}
+
+function sameLengthDistance(a: string, b: string): number {
+  if (a.length !== b.length) return 99
+  let dist = 0
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) dist += 1
+  return dist
+}
+
+/** Catalog codes present on loaded locations, for scoring OCR passes. */
+export function catalogSiteCodeSet(): Set<string> {
+  const codes = new Set<string>()
+  for (const loc of getAllLocations()) {
+    if (loc.id.startsWith('custom-')) continue
+    const code = locationSiteCode(loc)
+    if (code) codes.add(code)
+  }
+  return codes
+}
+
+function codePattern(code: string): RegExp {
+  return new RegExp(code.split('').join('\\s*'), 'ig')
+}
+
+function nameStem(raw: string, code: string): string {
+  return normalize(raw.replace(codePattern(code), ''))
+}
+
+function nearCodedLocations(
+  raw: string,
+  code: string,
+  allowGateways: boolean,
+): Location[] {
+  const stem = nameStem(raw, code)
+  const near: Location[] = []
+  for (const loc of getAllLocations()) {
+    if (loc.id.startsWith('custom-')) continue
+    if (!allowGateways && isGateway(loc)) continue
+    const locCode = locationSiteCode(loc)
+    if (!locCode || sameLengthDistance(code, locCode) !== 1) continue
+    if (stem) {
+      const names = [loc.name, loc.shortName, ...(loc.aliases ?? [])]
+      const stemHit = names.some((name) => {
+        const n = nameStem(name, locCode)
+        return n && (n.includes(stem) || stem.includes(n))
+      })
+      if (!stemHit) continue
+    }
+    near.push(loc)
+  }
+  return near
 }
 
 export function findAllLocationsByName(
@@ -334,7 +400,15 @@ export function findAllLocationsByName(
   let ranked: Location[]
   if (exact.length) ranked = exact
   else if (coded.length === 1) ranked = coded
-  else {
+  else if (code && !coded.length) {
+    const near = nearCodedLocations(raw, code, allowGateways)
+    if (near.length === 1) ranked = near
+    else {
+      fuzzy.sort((a, b) => b.score - a.score)
+      if (fuzzy.length >= 2 && fuzzy[0].score - fuzzy[1].score < 0.04) ranked = []
+      else ranked = fuzzy.map((f) => f.loc)
+    }
+  } else {
     fuzzy.sort((a, b) => b.score - a.score)
     // Two Nyx I sites with nearly the same OCR score should not silently pick the first.
     if (fuzzy.length >= 2 && fuzzy[0].score - fuzzy[1].score < 0.04) ranked = []
@@ -416,6 +490,48 @@ export function matchOcrLocationName(
   return best && best.score >= 0.72 ? best.loc : undefined
 }
 
+/** Closest catalog spelling for an OCR'd name, or the raw text. */
+function canonicalFrom(raw: string, known: string[]): string {
+  const trimmed = raw.trim()
+  const q = normalize(trimmed)
+  if (q.length < 3) return trimmed
+  let best: string | undefined
+  let bestDist = Infinity
+  let tie = false
+  for (const name of known) {
+    const n = normalize(name)
+    if (n === q) return name
+    if (Math.abs(n.length - q.length) > 2) continue
+    const dist = editDistance(q, n)
+    if (dist < bestDist) {
+      best = name
+      bestDist = dist
+      tie = false
+    } else if (dist === bestDist) tie = true
+  }
+  const allowed = q.length >= 10 ? 2 : q.length >= 5 ? 1 : 0
+  return best && !tie && bestDist <= allowed ? best : trimmed
+}
+
+export function canonicalCommodity(raw: string): string {
+  return canonicalFrom(raw, state.commodities.map((c) => c.name))
+}
+
+export function canonicalGiver(raw: string): string {
+  return canonicalFrom(raw, state.givers.filter((g) => !g.startsWith('~')))
+}
+
+/**
+ * A place only one catalog location can be, used to learn which system a
+ * contract is in before resolving gateways that share a name.
+ */
+export function unambiguousLocation(raw: string): Location | undefined {
+  if (/gateway|jump/i.test(raw)) return undefined
+  const hits = findAllLocationsByName(raw)
+  if (hits.length) return hits.length === 1 ? hits[0] : undefined
+  return matchOcrLocationName(raw)
+}
+
 /** Canonical short name for titles / labels, or the raw text if unknown. */
 export function canonicalLocationLabel(raw: string): string {
   return matchOcrLocationName(raw)?.shortName ?? raw.trim()
@@ -467,7 +583,10 @@ export function resolveContractLocation(
   const rawKey = normalize(trimmed)
 
   const nyx = getNyxGatewayPyro()
-  if (/nyx\s+gateway/i.test(trimmed)) {
+  const anchorSystem = match?.anchors[0]?.system
+  const otherSide =
+    anchorSystem && anchorSystem !== nyx.system && findAllLocationsByName(trimmed, match).length > 0
+  if (/nyx\s+gateway/i.test(trimmed) && !otherSide) {
     ctx.usedIds.add(nyx.id)
     if (rawKey) ctx.usedRaws.add(rawKey)
     return nyx

@@ -1465,20 +1465,10 @@ button.chip.on {
 }
 
 .mission-title-row .mission-done-tag,
-.route-completed .mission-done-tag,
 .route-action-code + .mission-done-tag {
   flex-shrink: 0;
   margin-right: 0.35rem;
   background: rgba(72, 180, 110, 0.14);
-}
-
-.route-steps .route-completed {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.3rem;
-  margin: 0.55rem 0 0;
-  padding-top: 0.45rem;
-  border-top: 1px solid rgba(148, 176, 196, 0.12);
 }
 
 .mission-row-compact .mission-name-scroll {
@@ -3523,6 +3513,30 @@ button.primary.danger {
   max-height: 7.5rem;
 }
 
+.objective-group-head {
+  margin: 0.5rem 0 0.2rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.objective-panel.is-grouped {
+  margin-left: 0.6rem;
+  border-left: 2px solid rgba(72, 180, 110, 0.45);
+}
+
+.ocr-region-crop {
+  display: block;
+  max-width: 100%;
+  max-height: 14rem;
+  margin-bottom: 0.3rem;
+  border: 1px solid rgba(148, 176, 196, 0.25);
+  border-radius: 3px;
+  object-fit: contain;
+  object-position: left top;
+}
+
 button.primary,
 button.ghost {
   font-family: var(--font-body);
@@ -3751,6 +3765,175 @@ button.danger {
   grid-template-columns: 1fr 1fr;
   gap: 0.4rem;
   margin-top: 0.55rem;
+}
+
+.route-mission-tags {
+  display: flex;
+  flex: 1 1 12rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.route-mission-tags .mission-code {
+  margin-right: 0;
+}
+
+.route-mission-tags .mission-code.is-here {
+  padding: 0.2rem 0.7rem;
+  font-size: 0.9rem;
+  font-weight: 800;
+}
+
+.route-mission-tags .mission-code.is-done {
+  opacity: 0.42;
+  filter: grayscale(0.7);
+}
+
+.route-mission-tags .mission-code.is-current {
+  color: #102016;
+  background: #8ddea8;
+  border-color: #c8f5d6;
+  box-shadow: 0 0 0 2px rgba(141, 222, 168, 0.35);
+}
+
+.route-mission-tags .mission-code.is-next {
+  color: #241806;
+  background: #e2b15a;
+  border-color: #f3d59a;
+  box-shadow: 0 0 0 2px rgba(226, 177, 90, 0.32);
+}
+
+.route-track {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0.28rem 0.4rem;
+  margin: 0.28rem 0 0;
+  max-width: 100%;
+  font-size: 0.78rem;
+  line-height: 1.25;
+  color: var(--fog);
+}
+
+.route-track-kicker {
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--mint);
+}
+
+.route-track-why {
+  flex-basis: 100%;
+  font-size: 0.68rem;
+  text-align: center;
+  color: var(--muted);
+}
+
+button.mission-code,
+button.tag {
+  appearance: none;
+  cursor: pointer;
+  font-family: inherit;
+  background: transparent;
+}
+
+button.tag {
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+button.mission-code {
+  font-family: ui-monospace, 'Cascadia Code', 'Segoe UI Mono', monospace;
+  background: rgba(72, 180, 110, 0.22);
+}
+
+button.mission-code:hover,
+button.tag:hover {
+  border-color: rgba(140, 220, 170, 0.8);
+}
+
+.mission-popup {
+  width: min(520px, 100%);
+}
+
+.mission-popup-head {
+  align-items: flex-start;
+}
+
+.mission-popup-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.mission-popup-title h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.mission-popup-meta {
+  margin: 0.35rem 0 0.8rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.mission-popup-section {
+  margin: 0 0 0.4rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.mission-popup-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.mission-popup-item {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 0.25rem 0.55rem;
+  align-items: center;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+}
+
+.mission-popup-item.is-done {
+  opacity: 0.72;
+}
+
+.mission-popup-item input {
+  grid-row: span 2;
+}
+
+.mission-popup-kind {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.mission-popup-item-name {
+  font-size: 0.9rem;
+}
+
+.mission-popup-stop {
+  grid-column: 2 / -1;
+  color: var(--muted);
+  font-size: 0.78rem;
 }
 
 .route-step-cargo {

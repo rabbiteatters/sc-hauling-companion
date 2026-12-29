@@ -6,11 +6,28 @@ const ACTIVE_KEY = 'sc-hauling-ocr-regions-active-v4'
 const DEFAULT_KEY = 'sc-hauling-ocr-regions-default-v4'
 
 export const DEFAULT_OCR_REGIONS: OcrRegionMap = {
-  title: { x: 0.348, y: 0.185, w: 0.3, h: 0.05 },
-  reward: { x: 0.84, y: 0.167, w: 0.08, h: 0.034 },
-  giver: { x: 0.675, y: 0.212, w: 0.24, h: 0.033 },
+  // Tall enough for titles that wrap onto a second line.
+  title: { x: 0.348, y: 0.178, w: 0.31, h: 0.078 },
+  // The contract panel drifts a little between screenshots, so leave margin.
+  reward: { x: 0.83, y: 0.162, w: 0.1, h: 0.04 },
+  giver: { x: 0.675, y: 0.209, w: 0.255, h: 0.04 },
   info: { x: 0.348, y: 0.27, w: 0.262, h: 0.48 },
+  objectives: { x: 0.635, y: 0.27, w: 0.285, h: 0.46 },
+}
+
+/** Earlier built-in layout; saved copies of it move to the current one. */
+const OLD_DEFAULT_REGIONS: Partial<OcrRegionMap> = {
+  title: { x: 0.348, y: 0.185, w: 0.3, h: 0.05 },
+  reward: { x: 0.84, y: 0.167, w: 0.08, h: 0.04 },
+  giver: { x: 0.675, y: 0.212, w: 0.24, h: 0.04 },
   objectives: { x: 0.635, y: 0.27, w: 0.285, h: 0.38 },
+}
+
+function sameRect(a: OcrRegionRect, b: OcrRegionRect | undefined): boolean {
+  return (
+    b != null &&
+    (['x', 'y', 'w', 'h'] as const).every((k) => Math.abs(a[k] - b[k]) < 0.0005)
+  )
 }
 
 export const OCR_REGION_LABELS: Record<OcrRegionId, string> = {
@@ -62,7 +79,8 @@ function parseStored(raw: string): OcrRegionMap | null {
     for (const id of OCR_REGION_IDS) {
       const rect = parsed[id] ?? (id === 'title' ? parsed.header : undefined)
       if (rect) {
-        out[id] = clampRect(rect)
+        const clamped = clampRect(rect)
+        out[id] = sameRect(clamped, OLD_DEFAULT_REGIONS[id]) ? DEFAULT_OCR_REGIONS[id] : clamped
         any = true
       }
     }
@@ -120,7 +138,15 @@ export function markOcrRegionsAsDefault(regions: OcrRegionMap): void {
   writeKey(ACTIVE_KEY, clean)
 }
 
-export type CropEnhance = 'none' | 'invert' | 'ink' | 'blue' | 'blueMask' | 'flatten' | 'tophat'
+export type CropEnhance =
+  | 'none'
+  | 'invert'
+  | 'ink'
+  | 'contrast'
+  | 'blue'
+  | 'blueMask'
+  | 'flatten'
+  | 'tophat'
 
 function isUiBlue(r: number, g: number, b: number): boolean {
   // SC contract “N SCU” accent — cyan/blue, not white/gray chrome
@@ -177,6 +203,30 @@ function whiteInkEnhance(ctx: CanvasRenderingContext2D, w: number, h: number): v
     d[i + 2] = v
     d[i + 3] = 255
   }
+  ctx.putImageData(img, 0, 0)
+}
+
+/**
+ * Stretch between the crop's own background and text levels, then darken the
+ * mid-tones so blurred digit holes stay open. Light text → dark ink.
+ */
+function contrastEnhance(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  const img = ctx.getImageData(0, 0, w, h)
+  const n = w * h
+  const bright = luminance(img.data, n)
+  const hist = new Uint32Array(256)
+  for (let p = 0; p < n; p++) hist[Math.round(bright[p])]++
+  const level = (frac: number) => {
+    let seen = 0
+    for (let v = 0; v < 256; v++) {
+      seen += hist[v]
+      if (seen >= frac * n) return v
+    }
+    return 255
+  }
+  const lo = level(0.5)
+  const span = Math.max(40, level(0.995) - lo)
+  writeInk(img, (p) => Math.pow(Math.max(0, Math.min(1, (bright[p] - lo) / span)), 1.8) * 255)
   ctx.putImageData(img, 0, 0)
 }
 
@@ -373,20 +423,104 @@ export async function cropBlueScuBlob(
 }
 
 /**
+ * Tight box around the reward digits inside the reward zone, without the
+ * currency icon in front of them. Null when no clear text line is found.
+ */
+export function findRewardAmountRect(
+  source: ImageBitmap,
+  rect: OcrRegionRect,
+): OcrRegionRect | null {
+  const r = clampRect(rect)
+  const unit = source.height / 1080
+  const sx = Math.floor(r.x * source.width)
+  const sy = Math.floor(r.y * source.height)
+  const sw = Math.max(1, Math.min(source.width - sx, Math.floor(r.w * source.width)))
+  const sh = Math.max(1, Math.min(source.height - sy, Math.floor(r.h * source.height)))
+  const probe = document.createElement('canvas')
+  probe.width = sw
+  probe.height = sh
+  const ctx = probe.getContext('2d', { willReadFrequently: true })!
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh)
+  const bright = luminance(ctx.getImageData(0, 0, sw, sh).data, sw * sh)
+  const sorted = Float32Array.from(bright).sort()
+  const lo = sorted[Math.floor(sorted.length * 0.5)]
+  const hi = sorted[Math.floor(sorted.length * 0.99)]
+  if (hi - lo < 50) return null
+  const lit = (x: number, y: number) => bright[y * sw + x] > lo + (hi - lo) * 0.5
+
+  const rows = Array.from({ length: sh }, (_, y) => {
+    let count = 0
+    for (let x = 0; x < sw; x++) if (lit(x, y)) count++
+    return count
+  })
+  // The busiest band of rows is the amount; a neighbouring line may peek in.
+  let top = -1
+  let bottom = -1
+  let most = 0
+  for (let y = 0; y < sh; y++) {
+    if (rows[y] === 0) continue
+    let end = y
+    let total = 0
+    while (end < sh && rows[end] > 0) total += rows[end++]
+    if (total > most) {
+      most = total
+      top = y
+      bottom = end - 1
+    }
+    y = end
+  }
+  const textH = bottom - top + 1
+  if (top < 0 || textH < 6 * unit || textH > 30 * unit) return null
+
+  const runs: [number, number][] = []
+  let start = -1
+  for (let x = 0; x <= sw; x++) {
+    let on = false
+    if (x < sw) for (let y = top; y <= bottom && !on; y++) on = lit(x, y)
+    if (on && start < 0) start = x
+    else if (!on && start >= 0) {
+      runs.push([start, x - 1])
+      start = -1
+    }
+  }
+  if (!runs.length) return null
+  // Split into clusters at wide gaps; the widest cluster is the amount.
+  const clusters: [number, number][] = [[...runs[0]]]
+  for (const [a, b] of runs.slice(1)) {
+    const last = clusters[clusters.length - 1]
+    if (a - last[1] >= textH * 0.42) clusters.push([a, b])
+    else last[1] = b
+  }
+  const [left, right] = clusters.reduce((best, c) => (c[1] - c[0] > best[1] - best[0] ? c : best))
+  if (right - left < textH * 2) return null
+
+  const pad = Math.round(3 * unit)
+  const x0 = Math.max(0, sx + left - pad)
+  const y0 = Math.max(0, sy + top - pad)
+  return {
+    x: x0 / source.width,
+    y: y0 / source.height,
+    w: (right - left + 1 + pad * 2) / source.width,
+    h: (textH + pad * 2) / source.height,
+  }
+}
+
+/**
  * Plain crop + mild upscale. Optional soft enhance for reward/info digits.
- * Reward uses nearest-neighbor — bilinear blur turns “9” into “8”.
+ * `scale` is relative to a 1080p screenshot and may crop below the minimum
+ * zone size; `pad` adds a white margin around an enhanced crop.
  */
 export async function cropImageRegion(
   source: ImageBitmap | HTMLImageElement,
   rect: OcrRegionRect,
   regionId?: OcrRegionId,
-  opts?: { enhance?: CropEnhance; minEdge?: number; smooth?: boolean },
+  opts?: { enhance?: CropEnhance; minEdge?: number; smooth?: boolean; scale?: number; pad?: number },
 ): Promise<Blob> {
-  const r = clampRect(rect)
+  const r = opts?.scale ? rect : clampRect(rect)
   const srcW = 'width' in source ? source.width : (source as HTMLImageElement).naturalWidth
   const srcH = 'height' in source ? source.height : (source as HTMLImageElement).naturalHeight
-  const sx = Math.floor(r.x * srcW)
-  const sy = Math.floor(r.y * srcH)
+  const sx = Math.max(0, Math.floor(r.x * srcW))
+  const sy = Math.max(0, Math.floor(r.y * srcH))
   const sw = Math.max(1, Math.min(srcW - sx, Math.floor(r.w * srcW)))
   const sh = Math.max(1, Math.min(srcH - sy, Math.floor(r.h * srcH)))
 
@@ -395,13 +529,15 @@ export async function cropImageRegion(
   const target =
     opts?.minEdge ??
     (regionId === 'reward' || regionId === 'info' ? 520 : 400)
-  const scale = glarePass
-    ? Math.max(1, (GLARE_PASS_SCALE * 1080) / srcH)
-    : Math.max(1, target / Math.min(sw, sh))
+  const scale = opts?.scale
+    ? (opts.scale * 1080) / srcH
+    : glarePass
+      ? Math.max(1, (GLARE_PASS_SCALE * 1080) / srcH)
+      : Math.max(1, target / Math.min(sw, sh))
   const dw = Math.max(1, Math.round(sw * scale))
   const dh = Math.max(1, Math.round(sh * scale))
 
-  const smooth = opts?.smooth ?? (glarePass || regionId !== 'reward')
+  const smooth = opts?.smooth ?? (glarePass || Boolean(opts?.scale) || regionId !== 'reward')
   const canvas = document.createElement('canvas')
   canvas.width = dw
   canvas.height = dh
@@ -414,6 +550,7 @@ export async function cropImageRegion(
 
   if (enhance === 'invert' || enhance === 'blue') softEnhance(ctx, dw, dh, enhance)
   else if (enhance === 'ink') whiteInkEnhance(ctx, dw, dh)
+  else if (enhance === 'contrast') contrastEnhance(ctx, dw, dh)
   else if (enhance === 'blueMask') blueMaskEnhance(ctx, dw, dh)
   else if (enhance === 'flatten') {
     flattenEnhance(ctx, dw, dh, Math.max(4, Math.round(FLATTEN_RADIUS * srcH * scale)))
@@ -421,8 +558,20 @@ export async function cropImageRegion(
     tophatEnhance(ctx, dw, dh, Math.max(2, Math.round(TOPHAT_RADIUS * srcH * scale)))
   }
 
+  let output = canvas
+  const pad = opts?.pad ?? 0
+  if (pad > 0 && enhance !== 'none') {
+    output = document.createElement('canvas')
+    output.width = dw + pad * 2
+    output.height = dh + pad * 2
+    const octx = output.getContext('2d')!
+    octx.fillStyle = '#ffffff'
+    octx.fillRect(0, 0, output.width, output.height)
+    octx.drawImage(canvas, pad, pad)
+  }
+
   return new Promise((resolve, reject) => {
-    canvas.toBlob(
+    output.toBlob(
       (b) => (b ? resolve(b) : reject(new Error('Crop failed'))),
       'image/png',
     )

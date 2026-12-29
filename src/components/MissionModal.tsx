@@ -17,7 +17,7 @@ import {
 } from '../lib/objectives'
 import { syncDraftFromObjectives, type DraftCache } from '../lib/appCache'
 import { OCR_REGION_IDS, OCR_REGION_LABELS } from '../lib/ocrRegions'
-import type { HaulType, Location, Mission } from '../types'
+import type { HaulType, Location, Mission, OcrRegionId } from '../types'
 import type { CommodityInfo } from '../api/uex'
 import { GiverPicker } from './GiverPicker'
 import { HaulTypePicker } from './HaulTypePicker'
@@ -97,6 +97,8 @@ export interface OcrBatchItem {
   regions: OcrRegionTexts
   /** Full OCR debug dump (region crops + extras) */
   text: string
+  /** The crop each zone was read from, shown in the debug panel. */
+  crops?: Partial<Record<OcrRegionId, Blob>>
   imageUrl: string | null
   source: File | Blob | null
 }
@@ -910,6 +912,7 @@ export function MissionModal({
               registerEditTitle={registerEditTitle}
               ocrImageUrl={current?.imageUrl ?? null}
               ocrRegions={current?.regions}
+              ocrCrops={current?.crops}
               canRescan={Boolean(current?.source && onRescan)}
               onRescan={onRescan}
             />
@@ -925,10 +928,29 @@ export function MissionModal({
   )
 }
 
-/** Collapsible per-region OCR text for debug (not full-image dump). */
-function OcrExpandedDebug({ regions }: { regions?: OcrRegionTexts }) {
+/** Collapsible per-region OCR text, each beside the crop it was read from. */
+function OcrExpandedDebug({
+  regions,
+  crops,
+}: {
+  regions?: OcrRegionTexts
+  crops?: Partial<Record<OcrRegionId, Blob>>
+}) {
+  const [urls, setUrls] = useState<Partial<Record<OcrRegionId, string>>>({})
+  useEffect(() => {
+    const next: Partial<Record<OcrRegionId, string>> = {}
+    for (const id of OCR_REGION_IDS) {
+      const blob = crops?.[id]
+      if (blob) next[id] = URL.createObjectURL(blob)
+    }
+    setUrls(next)
+    return () => {
+      for (const url of Object.values(next)) URL.revokeObjectURL(url)
+    }
+  }, [crops])
+
   if (!regions) return null
-  const hasAny = OCR_REGION_IDS.some((id) => regions[id]?.trim())
+  const hasAny = OCR_REGION_IDS.some((id) => regions[id]?.trim() || crops?.[id])
   if (!hasAny) return null
 
   return (
@@ -938,6 +960,9 @@ function OcrExpandedDebug({ regions }: { regions?: OcrRegionTexts }) {
         {OCR_REGION_IDS.map((id) => (
           <div key={id} className="ocr-region-raw">
             <strong>{OCR_REGION_LABELS[id]}</strong>
+            {urls[id] && (
+              <img className="ocr-region-crop" src={urls[id]} alt={`${OCR_REGION_LABELS[id]} crop`} />
+            )}
             <pre>{regions[id]?.trim() || '(empty)'}</pre>
           </div>
         ))}
@@ -1346,7 +1371,7 @@ function OcrUploadBlock({
             </p>
           )}
 
-          <OcrExpandedDebug regions={current?.regions} />
+          <OcrExpandedDebug regions={current?.regions} crops={current?.crops} />
 
           <p className="hint tight">
             {current?.missions[0]
@@ -1385,6 +1410,7 @@ function EditMissionBody({
   registerEditTitle,
   ocrImageUrl,
   ocrRegions,
+  ocrCrops,
   canRescan,
   onRescan,
 }: {
@@ -1411,6 +1437,7 @@ function EditMissionBody({
   ) => void
   ocrImageUrl?: string | null
   ocrRegions?: OcrRegionTexts
+  ocrCrops?: Partial<Record<OcrRegionId, Blob>>
   canRescan?: boolean
   onRescan?: () => void
 }) {
@@ -1705,7 +1732,7 @@ function EditMissionBody({
           }
         />
       )}
-      <OcrExpandedDebug regions={ocrRegions} />
+      <OcrExpandedDebug regions={ocrRegions} crops={ocrCrops} />
 
       <MissionForm
         idPrefix="edit"

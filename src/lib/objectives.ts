@@ -80,6 +80,50 @@ function optionalAuto(
   }
 }
 
+function stopIds(stops: readonly { locationId: string }[]): string {
+  return [...new Set(stops.map((s) => s.locationId))].sort().join('|')
+}
+
+/**
+ * Objectives that belong together, as index groups in list order:
+ * same commodity starting or ending at the same place, or different
+ * commodities that start and end at the same places.
+ */
+export function groupObjectiveIndexes(
+  objectives: readonly Pick<MissionObjective, 'commodity' | 'pickups' | 'dropoffs'>[],
+): number[][] {
+  const parent = objectives.map((_, i) => i)
+  const root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i])))
+  const shares = (a: readonly { locationId: string }[], b: readonly { locationId: string }[]) =>
+    a.some((s) => b.some((t) => t.locationId === s.locationId))
+
+  for (let i = 0; i < objectives.length; i++) {
+    for (let j = i + 1; j < objectives.length; j++) {
+      const a = objectives[i]
+      const b = objectives[j]
+      const sameCommodity =
+        a.commodity.trim().toLowerCase() === b.commodity.trim().toLowerCase() &&
+        Boolean(a.commodity.trim())
+      const sameRoute =
+        a.pickups.length > 0 &&
+        a.dropoffs.length > 0 &&
+        stopIds(a.pickups) === stopIds(b.pickups) &&
+        stopIds(a.dropoffs) === stopIds(b.dropoffs)
+      const linked = sameCommodity
+        ? shares(a.pickups, b.pickups) || shares(a.dropoffs, b.dropoffs)
+        : sameRoute
+      if (linked) parent[root(j)] = root(i)
+    }
+  }
+
+  const groups = new Map<number, number[]>()
+  objectives.forEach((_, i) => {
+    const r = root(i)
+    groups.set(r, [...(groups.get(r) ?? []), i])
+  })
+  return [...groups.values()]
+}
+
 /** Wrap legacy flat cargo into a single objective. */
 export function legacyMissionToObjectives(
   m: Pick<Mission, 'commodity' | 'totalScu' | 'pickups' | 'dropoffs'> & {

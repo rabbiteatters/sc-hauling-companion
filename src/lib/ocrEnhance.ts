@@ -185,11 +185,12 @@ export function parseRewardAmount(raw: string): number | undefined {
 
   // 1) Strip heading-icon digit BEFORE normalizing spaces
   //    “7 958,250” → “958,250”  (must not become “7,958” first)
+  //    Million payouts (“2,113,750”) keep their leading digit.
   text = text.replace(/\b\d\s+(?=\d{1,3}[,.\s]\d{3}\b)/g, '')
-  text = text.replace(/\b\d,(?=\d{3},\d{3}\b)/g, '')
 
   // 2) Normalize thousands separators
   text = text
+    .replace(/\b(\d{1,3})[,.](\d{3})[,.](\d{3})\b/g, '$1,$2,$3')
     .replace(/\b(\d{1,3})\.(\d{3})\b/g, '$1,$2')
     .replace(/\b(\d{1,3})\s+(\d{3})\b/g, '$1,$2')
 
@@ -273,6 +274,21 @@ export function pickBestRewardText(candidates: string[]): string {
   return best
 }
 
+/** Majority vote across passes of the same reward crop; ties go to the earlier pass. */
+export function voteRewardAmount(candidates: string[]): number | undefined {
+  const votes = new Map<number, number>()
+  for (const c of candidates) {
+    const n = parseRewardAmount(c)
+    if (n == null || n < 5_000) continue
+    votes.set(n, (votes.get(n) ?? 0) + 1)
+  }
+  let best: number | undefined
+  for (const [n, count] of votes) {
+    if (best == null || count > (votes.get(best) ?? 0)) best = n
+  }
+  return best
+}
+
 /**
  * Full-image / loose fallback when reward crop is empty or icon-only.
  * Contract UI often shows the payout with no “aUEC” label — use haul-sized amounts.
@@ -304,6 +320,21 @@ function normalizeDeliverText(objText: string): string {
     .replace(/[|\\]/g, '/')
     // Common OCR: O/o for 0 in “0/126”
     .replace(/\b[oO]\s*\/\s*(\d+)/g, '0/$1')
+    .replace(/(\d)\s*sc{1,2}u{1,2}\b/gi, '$1 SCU')
+}
+
+/** Drop the objective bullet OCR leaves in front of Deliver / Collect. */
+function stripBullet(line: string): string {
+  return line.replace(/^(?:[^\s]{1,3}\s+)?(?=(?:del[il1]ver|col+ect)\b)/i, '')
+}
+
+/** A modern “Deliver X to Y: 0/N SCU” line that has not reached its amount yet. */
+function isOpenDeliver(line: string): boolean {
+  return (
+    /^del[il1]ver\s+[A-Za-z]/i.test(line) &&
+    !/\d+\s*\/?\s*\d*\s*sc{1,2}u/i.test(line) &&
+    line.length < 140
+  )
 }
 
 /**
@@ -320,9 +351,10 @@ export function unwrapObjectiveText(text: string): string {
 
   for (const raw of lines) {
     // A wrapped unit on its own line often reads as "SCcu"
-    const line = raw.replace(/\u00A0/g, ' ').trim().replace(/^sc{1,2}u$/i, 'SCU')
+    const line = stripBullet(raw.replace(/\u00A0/g, ' ').trim()).replace(/^sc{1,2}u{1,2}\.?$/i, 'SCU')
     if (!line) {
-      out.push('')
+      // Tesseract sometimes puts a blank line inside one wrapped objective.
+      if (!isOpenDeliver(out[out.length - 1] ?? '')) out.push('')
       continue
     }
     const prev = out[out.length - 1]
@@ -332,7 +364,12 @@ export function unwrapObjectiveText(text: string): string {
     }
     const incomplete =
       Boolean(prev) &&
-      (/[/-]\s*$/.test(prev) ||
+      (isOpenDeliver(prev) ||
+        /[/-]\s*$/.test(prev) ||
+        (/^col+ect\b/i.test(prev) &&
+          !/[.]\s*$/.test(prev) &&
+          prev.length < 110 &&
+          /^(?:of\s+|pyro\b|lagrange\b)/i.test(line)) ||
         /\b(?:to|from|of)\s*$/i.test(prev) ||
         (/\b(?:del[il1]ver|col+ect)\b/i.test(prev) && !/\b(?:to|from)\s+\S/i.test(prev)))
     if (prev && incomplete && !startsNew(line)) {
@@ -349,6 +386,17 @@ export type DeliverLine = {
   commodity: string
   dropRaw: string
   index: number
+}
+
+const COMMODITY_CHARS = "[A-Za-z][A-Za-z0-9'’ ()&-]{1,40}?"
+
+/** “Gaslight at the L2 Lagrange of Pyro V” → “Gaslight”. */
+function cleanObjectivePlace(raw: string): string {
+  return raw
+    .replace(/\s+above\b.*/i, '')
+    .replace(/\s+at\s+the\b.*/i, '')
+    .replace(/[\s:：;,.'’]+$/, '')
+    .trim()
 }
 
 /** All “Deliver 0/N SCU of X to Y” lines (OCR-tolerant), in document order. */
@@ -384,8 +432,10 @@ export function parseAllDeliverLines(objText: string): DeliverLine[] {
   }
   if (!out.length) {
     // Current UI: “Deliver Iron to Covalex Center W9I005: 0/145 SCU”
-    const modern =
-      /del[il1]ver\s+([A-Za-z][A-Za-z0-9'’ -]{1,40}?)\s+to\s+(.+?)(?:\s*[:：]\s*|\s+)(?:\d+\s*\/\s*)?(\d+)\s*scu/gi
+    const modern = new RegExp(
+      `del[il1]ver\\s+(${COMMODITY_CHARS})\\s+to\\s+(.+?)(?:\\s*[:：;]\\s*|\\s+)(?:\\d+\\s*\\/\\s*)?(\\d+)\\s*scu`,
+      'gi',
+    )
     modern.lastIndex = 0
     let m: RegExpExecArray | null
     while ((m = modern.exec(text)) !== null) {
@@ -396,7 +446,7 @@ export function parseAllDeliverLines(objText: string): DeliverLine[] {
       out.push({
         totalScu,
         commodity: m[1].trim(),
-        dropRaw: m[2].replace(/\s+above\b.*/i, '').replace(/[:：]\s*$/, '').trim(),
+        dropRaw: cleanObjectivePlace(m[2]),
         index: m.index,
       })
     }
@@ -406,16 +456,16 @@ export function parseAllDeliverLines(objText: string): DeliverLine[] {
   return out
 }
 
-/** First deliver line — contract total / commodity / drop when only one leg. */
 export type ConstructionLeg = {
   commodity: string
   totalScu: number
   dropRaw: string
-  pickupRaw?: string
+  /** Every Collect listed under this Deliver line. */
+  pickupRaws: string[]
   index: number
 }
 
-/** Pair each modern Deliver line with the Collect that follows it. */
+/** Pair each modern Deliver line with the Collect lines that follow it. */
 export function parseConstructionLegs(objText: string): ConstructionLeg[] {
   const text = unwrapObjectiveText(normalizeDeliverText(objText))
   const delivers = parseAllDeliverLines(text).filter((d) =>
@@ -424,30 +474,26 @@ export function parseConstructionLegs(objText: string): ConstructionLeg[] {
   if (!delivers.length) return []
 
   const collects: { commodity: string; pickupRaw: string; index: number }[] = []
-  const collectRe =
-    /col+ect\s+([A-Za-z][A-Za-z0-9'’ -]{1,40}?)\s+from\s+([^\n.]+)/gi
+  const collectRe = new RegExp(`col+ect\\s+(${COMMODITY_CHARS})\\s+from\\s+([^\\n.]+)`, 'gi')
   let m: RegExpExecArray | null
   while ((m = collectRe.exec(text)) !== null) {
     collects.push({
       commodity: m[1].trim(),
-      pickupRaw: m[2].replace(/\s+above\b.*/i, '').trim(),
+      pickupRaw: cleanObjectivePlace(m[2]),
       index: m.index,
     })
   }
 
+  // A Deliver line that failed to parse still ends the previous one's Collects.
+  const starts = [...text.matchAll(/del[il1]ver\b/gi)].map((hit) => hit.index ?? 0)
   return delivers.map((d) => {
-    const nextDeliver = delivers.find((other) => other.index > d.index)?.index ?? text.length
-    const pickup = collects.find(
-      (c) =>
-        c.index > d.index &&
-        c.index < nextDeliver &&
-        c.commodity.toLowerCase() === d.commodity.toLowerCase(),
-    ) ?? collects.find((c) => c.index > d.index && c.index < nextDeliver)
+    const nextDeliver = starts.find((i) => i > d.index) ?? text.length
+    const under = collects.filter((c) => c.index > d.index && c.index < nextDeliver && c.pickupRaw)
     return {
       commodity: d.commodity,
       totalScu: d.totalScu,
       dropRaw: d.dropRaw,
-      pickupRaw: pickup?.pickupRaw,
+      pickupRaws: under.map((c) => c.pickupRaw),
       index: d.index,
     }
   })

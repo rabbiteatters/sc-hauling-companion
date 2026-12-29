@@ -1,18 +1,30 @@
 /**
- * Contract OCR — region crops + full-image fallback.
- * Keep parsing simple; no digit “fixes” that corrupt 6/8/9.
+ * Contract OCR — each zone is read from its own crop; the full image is only
+ * a fallback when the zones give nothing usable.
  */
 import { createWorker, PSM } from 'tesseract.js'
 import {
+  canonicalCommodity,
+  canonicalGiver,
+  catalogSiteCodeSet,
+  createLocationResolveCtx,
   getAllLocations,
   getNyxGatewayPyro,
   matchOcrLocationName,
-  createLocationResolveCtx,
   resolveContractLocation,
+  unambiguousLocation,
   type HaulMatchContext,
 } from '../store/catalog'
 import { haulScopeOf, locationsShareScope, type HaulScope } from './haulScope'
-import type { HaulType, Location, Mission, OcrRegionId, OcrRegionMap } from '../types'
+import type {
+  HaulType,
+  Location,
+  Mission,
+  MissionStop,
+  OcrRegionId,
+  OcrRegionMap,
+  OcrRegionRect,
+} from '../types'
 import {
   DEFAULT_HAUL_TYPE,
   inferHaulType,
@@ -21,6 +33,7 @@ import {
   parseHaulType,
 } from './haulTypes'
 import {
+  collectCrateSizes,
   parseAllDeliverLines,
   parseConstructionLegs,
   parseConstructionTitle,
@@ -31,15 +44,18 @@ import {
   pickMaxCrateSize,
   reconstructHaulTitle,
   unwrapObjectiveText,
+  voteRewardAmount,
 } from './ocrEnhance'
 import { createEmptyObjective } from './objectives'
 import {
   clampRegionMap,
   cropBlueScuBlob,
   cropImageRegion,
+  findRewardAmountRect,
   loadOcrRegions,
   OCR_REGION_IDS,
   OCR_REGION_LABELS,
+  type CropEnhance,
 } from './ocrRegions'
 import { DEFAULT_MAX_UNIT_SCU, buildStops, createMission } from './spread'
 
@@ -58,74 +74,84 @@ export interface OcrRegionTexts {
 }
 
 type TessWorker = Awaited<ReturnType<typeof createWorker>>
+type TessPage = Awaited<ReturnType<TessWorker['recognize']>>['data']
 
-/**
- * Reward crop is already large enough for icon + amount.
- * Run sharp + smooth + ink passes; if they only disagree on 8↔9, keep the 9.
- */
+interface ZoneRead {
+  text: string
+  /** The crop Tesseract read, for the debug panel. */
+  crop: Blob
+}
+
+async function recognizeAs(
+  worker: TessWorker,
+  blob: Blob,
+  mode: PSM,
+  whitelist = '',
+): Promise<TessPage> {
+  try {
+    await worker.setParameters({ tessedit_char_whitelist: whitelist, tessedit_pageseg_mode: mode })
+    const { data } = await worker.recognize(blob, {}, { text: true, blocks: true })
+    return data
+  } finally {
+    await worker.setParameters({ tessedit_char_whitelist: '', tessedit_pageseg_mode: PSM.AUTO })
+  }
+}
+
+function formatAuec(n: number): string {
+  return new Intl.NumberFormat('en-US').format(n)
+}
+
+/** Read the reward digits alone, without the currency icon, and vote across passes. */
 async function readRewardRegion(
   worker: TessWorker,
   bitmap: ImageBitmap,
-  rect: Parameters<typeof cropImageRegion>[1],
-): Promise<string> {
-  const tryCrop = async (
-    enhance: 'none' | 'ink',
-    smooth: boolean,
-  ) => {
-    const blob = await cropImageRegion(bitmap, rect, 'reward', {
-      enhance,
-      minEdge: 480,
-      smooth,
-    })
-    try {
-      await worker.setParameters({
-        tessedit_char_whitelist: '0123456789,. ',
-        tessedit_pageseg_mode: PSM.SINGLE_LINE,
-      })
-      const { data } = await worker.recognize(blob)
-      return (data.text ?? '').trim()
-    } finally {
-      await worker.setParameters({
-        tessedit_char_whitelist: '',
-        tessedit_pageseg_mode: PSM.AUTO,
-      })
+  rect: OcrRegionRect,
+): Promise<ZoneRead> {
+  const digits = async (blob: Blob) =>
+    ((await recognizeAs(worker, blob, PSM.SINGLE_LINE, '0123456789,. ')).text ?? '').trim()
+
+  const amountRect = findRewardAmountRect(bitmap, rect)
+  if (amountRect) {
+    const passes: { enhance: CropEnhance; scale: number }[] = [
+      { enhance: 'contrast', scale: 3 },
+      { enhance: 'invert', scale: 2 },
+      { enhance: 'contrast', scale: 2 },
+      { enhance: 'contrast', scale: 4 },
+      { enhance: 'none', scale: 2 },
+    ]
+    const reads: ZoneRead[] = []
+    for (const pass of passes) {
+      const crop = await cropImageRegion(bitmap, amountRect, 'reward', { ...pass, pad: 16 })
+      reads.push({ crop, text: await digits(crop) })
+      // Two matching reads in a row are enough.
+      if (reads.length === 2) {
+        const [a, b] = reads.map((r) => voteRewardAmount([r.text]))
+        if (a != null && a === b) break
+      }
     }
+    const amount = voteRewardAmount(reads.map((r) => r.text))
+    const winner = reads.find((r) => amount != null && parseRewardAmount(r.text) === amount)
+    if (amount != null && winner) return { text: formatAuec(amount), crop: winner.crop }
   }
 
-  // Img4 needs sharp; img3 often needs smooth — vote when they only differ by 8↔9
-  const tryTophat = async () => {
-    const blob = await cropImageRegion(bitmap, rect, 'reward', {
-      enhance: 'tophat',
-      minEdge: 480,
-      smooth: true,
-    })
-    try {
-      await worker.setParameters({
-        tessedit_char_whitelist: '0123456789,. ',
-        tessedit_pageseg_mode: PSM.SINGLE_LINE,
-      })
-      const { data } = await worker.recognize(blob)
-      return (data.text ?? '').trim()
-    } finally {
-      await worker.setParameters({
-        tessedit_char_whitelist: '',
-        tessedit_pageseg_mode: PSM.AUTO,
-      })
-    }
+  // No clean digit box (glare, unusual layout): read the whole zone.
+  const tryCrop = async (enhance: CropEnhance, smooth: boolean) => {
+    const crop = await cropImageRegion(bitmap, rect, 'reward', { enhance, minEdge: 480, smooth })
+    return { crop, text: await digits(crop) }
   }
-
-  // Img4 needs sharp; img3 often needs smooth — vote when they only differ by 8↔9.
-  // Tophat recovers the amount when a glare bloom sits on the payout.
-  const candidates = [
+  const reads = [
     await tryCrop('none', false),
     await tryCrop('none', true),
     await tryCrop('ink', false),
-    await tryTophat(),
+    await tryCrop('tophat', true),
   ]
-  return pickBestRewardText(candidates)
+  let best = pickBestRewardText(reads.map((r) => r.text))
+  if (parseRewardAmount(best) == null) {
+    reads.push(await tryCrop('flatten', true))
+    best = pickBestRewardText([best, reads[reads.length - 1].text])
+  }
+  return reads.find((r) => r.text === best) ?? { text: best, crop: reads[0].crop }
 }
-
-type TessPage = Awaited<ReturnType<TessWorker['recognize']>>['data']
 
 /** Lines Tesseract is fairly sure of — drops glare blotches read as letters. */
 const CONFIDENT_LINE = 60
@@ -146,33 +172,168 @@ function readQuality(page: TessPage): number {
   return score
 }
 
-/**
- * Plain crop, then a glare-proof crop; keeps whichever read more text with
- * confidence. Glare blooms hide whole lines in the plain pass.
- */
+/** What the objectives parser can use: parsed Deliver lines and Collect lines. */
+function objectiveLineScore(text: string): number {
+  const flat = unwrapObjectiveText(text)
+  const collects = flat.match(/col+ect\b[^\n]*\bfrom\b/gi)?.length ?? 0
+  return parseAllDeliverLines(flat).length * 2 + collects
+}
+
+/** Exact catalog site codes in the OCR text. */
+function catalogCodeHits(text: string): number {
+  const known = catalogSiteCodeSet()
+  if (!known.size) return 0
+  let hits = 0
+  for (const m of text.toUpperCase().matchAll(/\b([A-Z0-9]{5,8}|[A-Z]{2,5}-\d{1,4})\b/g)) {
+    const code = m[1].toLowerCase().replace(/-/g, '')
+    if (known.has(code)) hits += 1
+  }
+  return hits
+}
+
+/** True when some code-like token is not an exact catalog code. */
+function hasUnknownCode(text: string): boolean {
+  const known = catalogSiteCodeSet()
+  if (!known.size) return false
+  for (const m of text.matchAll(/\b([A-Z0-9]{5,8})\b/g)) {
+    const token = m[1]
+    if (/\d/.test(token) && /[A-Z]/.test(token) && !known.has(token.toLowerCase())) return true
+  }
+  return false
+}
+
+/** A Deliver line that did not parse, or fewer Collects than Delivers. */
+function objectivesLookPartial(text: string): boolean {
+  const flat = unwrapObjectiveText(text)
+  const mentions = flat.match(/del[il1]ver\b/gi)?.length ?? 0
+  const parsed = parseAllDeliverLines(flat).length
+  const collects = flat.match(/col+ect\b[^\n]*\bfrom\b/gi)?.length ?? 0
+  return parsed === 0 || parsed < mentions || collects < parsed
+}
+
+function titleIsUsable(text: string): boolean {
+  return Boolean(
+    parseConstructionTitle(text) ||
+      (parseHaulRank(text) && /\b(local|planetary|stellar|interstellar)\s+(small|medium|large)\b/i.test(text.replace(/\s+/g, ' '))),
+  )
+}
+
+/** Title or giver: plain crop first, an enhanced crop only when that fails. */
 async function readTextRegion(
   worker: TessWorker,
   bitmap: ImageBitmap,
-  rect: Parameters<typeof cropImageRegion>[1],
-  key: OcrRegionId,
-): Promise<string> {
-  const shortLine = key === 'giver'
-  let best = { score: -1, text: '' }
-  for (const enhance of ['none', shortLine ? 'tophat' : 'flatten'] as const) {
-    const blob = await cropImageRegion(bitmap, rect, key, { enhance })
-    const { data } = await worker.recognize(blob, {}, { text: true, blocks: true })
-    const score = readQuality(data)
-    if (score <= best.score) continue
-    const confident = shortLine
-      ? pageLines(data)
-          .filter((l) => l.confidence >= CONFIDENT_LINE)
-          .map((l) => l.text.trim())
-          .join('\n')
-      : ''
-    const text = confident || (data.text ?? '').trim()
-    best = { score, text }
+  rect: OcrRegionRect,
+  key: 'title' | 'giver',
+): Promise<ZoneRead> {
+  const usable = (text: string) => {
+    if (key === 'title') return titleIsUsable(text)
+    const giver = parseGiverName(text, { regionCrop: true })
+    return Boolean(giver && /contracted/i.test(text))
   }
-  return best.text
+  let best: (ZoneRead & { score: number }) | null = null
+  const passes: CropEnhance[] = ['none', 'contrast', key === 'giver' ? 'tophat' : 'flatten']
+  for (const enhance of passes) {
+    const crop = await cropImageRegion(bitmap, rect, key, { enhance, scale: 2, pad: 12 })
+    const page = await recognizeAs(worker, crop, PSM.SINGLE_BLOCK)
+    const confident = pageLines(page)
+      .filter((l) => l.confidence >= CONFIDENT_LINE)
+      .map((l) => l.text.trim())
+      .join('\n')
+    const text = confident || (page.text ?? '').trim()
+    if (usable(text)) return { text, crop }
+    const score = readQuality(page)
+    if (!best || score > best.score) best = { text, crop, score }
+  }
+  return best!
+}
+
+const SCU_TOKEN = /\d\s*\/\s*(\d+)/
+
+/**
+ * Re-read each “0/N SCU” on its own at a few scales. Blurred 6/8/9 digits
+ * flip between passes, so the majority reading wins.
+ */
+async function refineScuAmounts(
+  worker: TessWorker,
+  bitmap: ImageBitmap,
+  rect: OcrRegionRect,
+  page: TessPage,
+  scale: number,
+): Promise<string> {
+  const k = (scale * 1080) / bitmap.height
+  const originX = Math.floor(rect.x * bitmap.width)
+  const originY = Math.floor(rect.y * bitmap.height)
+  const margin = (4 * bitmap.height) / 1080
+  const passes: { enhance: CropEnhance; scale: number }[] = [
+    { enhance: 'contrast', scale: 2.5 },
+    { enhance: 'contrast', scale: 3 },
+    { enhance: 'invert', scale: 3 },
+    { enhance: 'none', scale: 2.5 },
+    { enhance: 'ink', scale: 2 },
+  ]
+  const out: string[] = []
+  for (const line of pageLines(page)) {
+    let text = line.text.trim()
+    const at = line.words.findIndex((w) => SCU_TOKEN.test(w.text))
+    if (at >= 0) {
+      const word = line.words[at]
+      const original = word.text.match(SCU_TOKEN)![1]
+      const last = line.words[Math.min(at + 1, line.words.length - 1)]
+      const x0 = originX + word.bbox.x0 / k - margin
+      const y0 = originY + line.bbox.y0 / k - margin
+      const x1 = originX + last.bbox.x1 / k + margin * 1.5
+      const y1 = originY + line.bbox.y1 / k + margin
+      const box = {
+        x: x0 / bitmap.width,
+        y: y0 / bitmap.height,
+        w: (x1 - x0) / bitmap.width,
+        h: (y1 - y0) / bitmap.height,
+      }
+      const votes = new Map<string, number>([[original, 1]])
+      for (const [i, pass] of passes.entries()) {
+        const crop = await cropImageRegion(bitmap, box, 'objectives', { ...pass, pad: 16 })
+        const read = (await recognizeAs(worker, crop, PSM.SINGLE_LINE)).text ?? ''
+        const n = read.match(SCU_TOKEN)?.[1]
+        if (n && n.length === original.length) votes.set(n, (votes.get(n) ?? 0) + 1)
+        if (i === 1 && votes.get(original) === 3) break
+      }
+      let winner = original
+      for (const [n, count] of votes) if (count > votes.get(winner)!) winner = n
+      if (winner !== original) {
+        text = text.replace(word.text, word.text.replace(SCU_TOKEN, (t) => t.replace(/\d+$/, winner)))
+      }
+    }
+    out.push(text)
+  }
+  return out.join('\n') || (page.text ?? '').trim()
+}
+
+/**
+ * Objectives: plain crop first. Enhanced crops run only when lines are
+ * missing or a site code is unknown, and win only with more usable lines or
+ * more exact catalog codes.
+ */
+async function readObjectivesRegion(
+  worker: TessWorker,
+  bitmap: ImageBitmap,
+  rect: OcrRegionRect,
+): Promise<ZoneRead> {
+  const scale = 2.5
+  let best: (ZoneRead & { rank: number; codes: number; page: TessPage; scale: number }) | null = null
+  for (const enhance of ['none', 'ink', 'contrast', 'flatten'] as const) {
+    if (best && !objectivesLookPartial(best.text) && (enhance === 'flatten' || !hasUnknownCode(best.text))) {
+      break
+    }
+    const crop = await cropImageRegion(bitmap, rect, 'objectives', { enhance, scale })
+    const page = await recognizeAs(worker, crop, PSM.SINGLE_BLOCK)
+    const text = (page.text ?? '').trim()
+    const rank = objectiveLineScore(text)
+    const codes = catalogCodeHits(text)
+    if (best && (rank < best.rank || (rank === best.rank && codes <= best.codes))) continue
+    best = { text, crop, rank, codes, page, scale }
+  }
+  const text = await refineScuAmounts(worker, bitmap, rect, best!.page, best!.scale)
+  return { text, crop: best!.crop }
 }
 
 /** Full-image read, with a flatten pass when the plain page is thin or unsure. */
@@ -183,7 +344,7 @@ async function readFullImage(
 ): Promise<string> {
   const first = await worker.recognize(file, {}, { text: true, blocks: true })
   let text = (first.data.text ?? '').trim()
-  let score = readQuality(first.data)
+  const score = readQuality(first.data)
   if (score >= 80 && text.length >= 80) return text
   try {
     const blob = await cropImageRegion(
@@ -200,71 +361,62 @@ async function readFullImage(
   return text
 }
 
-async function ocrDigitsScu(worker: TessWorker, blob: Blob): Promise<string> {
-  try {
-    await worker.setParameters({
-      tessedit_char_whitelist: '0123456789BbSCUscu ',
-    })
-    const { data } = await worker.recognize(blob)
-    return (data.text ?? '').trim()
-  } finally {
-    await worker.setParameters({ tessedit_char_whitelist: '' })
-  }
-}
-
 /**
- * Info / max crate: plain + soft-blue + blue-mask + blue-blob.
- * Blue “8 SCU” often reads as 4 unless isolated.
+ * Info / max crate. The plain crop is usually enough; the glare and blue
+ * passes run when it has no clear crate phrase, or reads 4/8 (blue “8” is
+ * often misread as “4”).
  */
 async function readInfoRegion(
   worker: TessWorker,
   bitmap: ImageBitmap,
-  rect: Parameters<typeof cropImageRegion>[1],
-): Promise<{ display: string; plain: string; blue: string; mask: string; blob: string }> {
-  const recognize = async (
-    enhance: 'none' | 'flatten' | 'blue' | 'blueMask',
-    minEdge: number,
-  ) => {
-    const crop = await cropImageRegion(bitmap, rect, 'info', { enhance, minEdge })
+  rect: OcrRegionRect,
+): Promise<{ display: string; crop: Blob; plain: string; blue: string; mask: string; blob: string }> {
+  const recognize = async (enhance: CropEnhance): Promise<ZoneRead> => {
+    const crop = await cropImageRegion(bitmap, rect, 'info', { enhance, scale: 2 })
     const { data } = await worker.recognize(crop)
-    return (data.text ?? '').trim()
+    return { crop, text: (data.text ?? '').trim() }
   }
 
-  const plain = await recognize('none', 560)
-  const flatten = await recognize('flatten', 560)
-  const blue = await recognize('blue', 560)
-  const mask = await recognize('blueMask', 640)
+  const plain = await recognize('none')
+  const strict = collectCrateSizes(plain.text)
+  if (strict.length && !strict.includes(4) && !strict.includes(8)) {
+    return { display: plain.text, crop: plain.crop, plain: plain.text, blue: '', mask: '', blob: '' }
+  }
 
-  let blobText = ''
+  let shown = plain
+  if (!strict.length) {
+    const flat = await recognize('flatten')
+    if (collectCrateSizes(flat.text).length || flat.text.length > plain.text.length * 1.2) shown = flat
+  }
+  const blue = (await recognize('blue')).text
+  const mask = (await recognize('blueMask')).text
+
+  let blob = ''
   try {
-    const blob = await cropBlueScuBlob(bitmap, rect, { minEdge: 300 })
-    if (blob) blobText = await ocrDigitsScu(worker, blob)
+    const crop = await cropBlueScuBlob(bitmap, rect, { minEdge: 300 })
+    if (crop) blob = ((await recognizeAs(worker, crop, PSM.AUTO, '0123456789BbSCUscu ')).text ?? '').trim()
   } catch {
-    blobText = ''
+    blob = ''
   }
 
-  const display =
-    /\d\s*scu/i.test(mask) || /[bB]\s*scu/i.test(mask)
-      ? mask
-      : /\d\s*scu/i.test(blobText)
-        ? blobText
-        : /\d\s*scu/i.test(blue)
-          ? blue
-          : /\d\s*scu/i.test(flatten)
-            ? flatten
-            : plain || flatten || blue || mask || blobText
-  return { display, plain: plain || flatten, blue, mask, blob: blobText }
+  // Show the readable text; the blue passes only feed the max-crate vote.
+  return { display: shown.text, crop: shown.crop, plain: shown.text, blue, mask, blob }
 }
 
 export async function readMissionImage(
   file: File | Blob,
   onProgress?: (p: OcrProgress) => void,
   regions?: OcrRegionMap,
-): Promise<{ text: string; missions: Mission[]; regions: OcrRegionTexts }> {
+): Promise<{
+  text: string
+  missions: Mission[]
+  regions: OcrRegionTexts
+  crops: Partial<Record<OcrRegionId, Blob>>
+}> {
   const map = clampRegionMap(regions ?? loadOcrRegions())
   const bitmap = await createImageBitmap(file)
 
-  // One continuum for the whole image: full pass + each region (not per Tesseract call).
+  // One continuum for the whole image: each region + the fallback pass.
   const phaseCount = 1 + OCR_REGION_IDS.length
   let phaseIndex = 0
   let phaseLabel = 'Starting OCR…'
@@ -295,88 +447,71 @@ export async function readMissionImage(
       objectives: '',
       full: '',
     }
-
-    // 1) Full image first — most reliable baseline
-    phaseIndex = 0
-    phaseLabel = 'Reading image…'
-    report(0)
-    const fullText = await readFullImage(worker, file, bitmap)
-    texts.full = fullText
-
     // Extra info texts for crate 4↔8 voting (not shown separately in preview)
-    let infoPlain = ''
-    let infoBlue = ''
-    let infoMask = ''
-    let infoBlob = ''
+    const extra: InfoOcrExtra = {}
+    const crops: Partial<Record<OcrRegionId, Blob>> = {}
 
-    // 2) Region crops — plain upscale; reward/info get soft enhance retries
-    let step = 0
-    for (const key of OCR_REGION_IDS) {
-      phaseIndex = 1 + step
+    // 1) Each zone from its own crop
+    for (const [step, key] of OCR_REGION_IDS.entries()) {
+      phaseIndex = step
       phaseLabel = `Reading ${OCR_REGION_LABELS[key]}…`
       report(0)
       try {
-        if (key === 'reward') {
-          texts.reward = await readRewardRegion(worker, bitmap, map.reward)
-        } else if (key === 'info') {
+        let zone: ZoneRead
+        if (key === 'reward') zone = await readRewardRegion(worker, bitmap, map.reward)
+        else if (key === 'objectives') zone = await readObjectivesRegion(worker, bitmap, map.objectives)
+        else if (key === 'info') {
           const info = await readInfoRegion(worker, bitmap, map.info)
-          texts.info = info.display
-          infoPlain = info.plain
-          infoBlue = info.blue
-          infoMask = info.mask
-          infoBlob = info.blob
-        } else {
-          texts[key] = await readTextRegion(worker, bitmap, map[key], key)
-        }
+          Object.assign(extra, {
+            infoPlain: info.plain,
+            infoBlue: info.blue,
+            infoMask: info.mask,
+            infoBlob: info.blob,
+          })
+          zone = { text: info.display, crop: info.crop }
+        } else zone = await readTextRegion(worker, bitmap, map[key], key)
+        texts[key] = zone.text
+        crops[key] = zone.crop
       } catch {
         texts[key] = ''
+        crops[key] ??= await cropImageRegion(bitmap, map[key], key, { scale: 1 }).catch(() => undefined)
       }
-      step += 1
+    }
+
+    let missions = parseRegionTexts(texts, extra)
+
+    // 2) Full image only as a fallback when the zones came up short
+    if (!missions.length || parseRewardAmount(texts.reward) == null) {
+      phaseIndex = OCR_REGION_IDS.length
+      phaseLabel = 'Reading image…'
+      report(0)
+      texts.full = await readFullImage(worker, file, bitmap)
+      missions = parseRegionTexts(texts, extra)
+      if (!missions.length && texts.full) missions = parseMissionText(texts.full)
+      // Last resort: parse joined region+full dump
+      if (!missions.length && (texts.full || texts.objectives)) {
+        missions = parseMissionText(
+          [texts.full, texts.title, texts.objectives, texts.info].filter(Boolean).join('\n'),
+        )
+      }
     }
     onProgress?.({ status: 'Parsing…', progress: 1 })
 
-    // Keep raw reward crop for preview (region already covers the full amount).
-    // Parse falls back to full image only if the crop amount can’t be read.
-    const merged: OcrRegionTexts = {
-      title: texts.title,
-      reward: texts.reward,
-      giver: texts.giver,
-      info: texts.info,
-      objectives: texts.objectives,
-      full: fullText,
-    }
-
     const debugDump = [
       '--- FULL ---',
-      fullText || '(empty)',
+      texts.full || '(empty)',
       ...OCR_REGION_IDS.map(
         (k) => `--- ${OCR_REGION_LABELS[k].toUpperCase()} ---\n${texts[k] || '(empty)'}`,
       ),
-      `--- INFO PLAIN ---\n${infoPlain || '(empty)'}`,
-      `--- INFO BLUE ---\n${infoBlue || '(empty)'}`,
-      `--- INFO MASK ---\n${infoMask || '(empty)'}`,
-      `--- INFO BLOB ---\n${infoBlob || '(empty)'}`,
+      `--- INFO PLAIN ---\n${extra.infoPlain || '(empty)'}`,
+      `--- INFO BLUE ---\n${extra.infoBlue || '(empty)'}`,
+      `--- INFO MASK ---\n${extra.infoMask || '(empty)'}`,
+      `--- INFO BLOB ---\n${extra.infoBlob || '(empty)'}`,
     ].join('\n\n')
 
-    let missions = parseRegionTexts(merged, {
-      infoPlain,
-      infoBlue,
-      infoMask,
-      infoBlob,
-    })
-    if (!missions.length && fullText) {
-      missions = parseMissionText(fullText)
-    }
-    // Last resort: parse joined region+full dump
-    if (!missions.length && (fullText || texts.objectives)) {
-      missions = parseMissionText(
-        [fullText, texts.title, texts.objectives, texts.info].filter(Boolean).join('\n'),
-      )
-    }
-
-    bitmap.close()
-    return { text: debugDump, missions, regions: merged }
+    return { text: debugDump, missions, regions: texts, crops }
   } finally {
+    bitmap.close()
     await worker.terminate()
   }
 }
@@ -442,12 +577,11 @@ function alignTitleDestination(
   return `${m[1]}${matched?.shortName ?? dropoffShortName}`
 }
 
-/** Prefer objectives crop when it has Deliver; otherwise full image. */
+/** Objectives come from their own zone; the full image only when that zone has none. */
 function objectivesText(regions: OcrRegionTexts | undefined, text: string): string {
-  const full = unwrapObjectiveText(regions?.full?.trim() || text)
   const obj = unwrapObjectiveText(regions?.objectives?.trim() || '')
-  if (obj.length >= 24 && /del[il1]ver|\d+\s*\/\s*\d+\s*scu/i.test(obj)) return obj
-  return full || obj || unwrapObjectiveText(text)
+  if (obj && /del[il1]ver|\d+\s*\/\s*\d+\s*scu/i.test(obj)) return obj
+  return unwrapObjectiveText(regions?.full?.trim() || text)
 }
 
 /** Objectives crop only — used for Nyx duplicate detection. */
@@ -631,6 +765,47 @@ function haulTypeForStops(title: string, locs: Location[]): HaulType {
   return `${named[0].toUpperCase()}${named.slice(1)} ${size} Haul` as HaulType
 }
 
+type LegGroup = {
+  commodity: string
+  totalScu: number
+  pickups: MissionStop[]
+  dropoffs: MissionStop[]
+  /** Some pickup amounts are estimates split across several Collects. */
+  estimated: boolean
+}
+
+function addStops(into: MissionStop[], stops: MissionStop[]) {
+  for (const stop of stops) {
+    const hit = into.find((s) => s.locationId === stop.locationId)
+    if (hit) hit.scu += stop.scu
+    else into.push({ ...stop })
+  }
+}
+
+/**
+ * Merge a leg into an earlier one of the same commodity when they share their
+ * single pickup or single dropoff. Merging legs that would fan out on both
+ * sides is skipped, since that would lose which pickup feeds which dropoff.
+ */
+function addToLegGroups(groups: LegGroup[], leg: LegGroup) {
+  const only = (stops: MissionStop[]) => (stops.length === 1 ? stops[0].locationId : undefined)
+  const group = groups.find((g) => {
+    if (g.commodity.toLowerCase() !== leg.commodity.toLowerCase()) return false
+    const sharedPickup = only(g.pickups) != null && only(g.pickups) === only(leg.pickups)
+    const sharedDrop = only(g.dropoffs) != null && only(g.dropoffs) === only(leg.dropoffs)
+    return sharedPickup || sharedDrop
+  })
+  if (!group) {
+    groups.push(leg)
+    return
+  }
+  group.totalScu += leg.totalScu
+  group.estimated ||= leg.estimated
+  addStops(group.pickups, leg.pickups)
+  addStops(group.dropoffs, leg.dropoffs)
+}
+
+/** Modern objectives: “Deliver X to Y: 0/N SCU” followed by one or more Collects. */
 function parseConstructionHaul(
   text: string,
   regions: OcrRegionTexts | undefined,
@@ -652,50 +827,26 @@ function parseConstructionHaul(
   if (!legs.length) legs = parseConstructionLegs(fullFallback)
   if (!legs.length) legs = parseConstructionLegs(text)
   if (!legs.length) return null
+  // Without a title zone, only trust a full-image title that has a rank beside it.
+  const haulSource = titleText || (regions?.full ?? text).split('\n').find((l) => parseHaulRank(l) && /\bhaul\b/i.test(l)) || ''
+  const namedHaul = title ? undefined : parseHaulType(haulSource.replace(/\s+/g, ' '))
+  const rank = title ? undefined : parseHaulRank(haulSource)
   if (!title && !/multi-delivery/i.test(`${titleText}\n${fullFallback}\n${text}`)) {
     // Old “Deliver 0/N SCU of X to Y” contracts stay on the stellar parser.
-    if (!legs.every((leg) => leg.pickupRaw)) return null
+    if (!legs.some((leg) => leg.pickupRaws.length)) return null
   }
 
-  const dropCtx = createLocationResolveCtx({ nyxOnDuplicate: false })
-  const pickCtx = createLocationResolveCtx({ nyxOnDuplicate: false })
-  const objectives = []
-  const resolvedLocs: Location[] = []
-  for (const leg of legs) {
-    const drop = resolveContractLocation(leg.dropRaw, dropCtx)
-    const pickupRaw = leg.pickupRaw
-    const pickup = pickupRaw ? resolveContractLocation(pickupRaw, pickCtx) : undefined
-    if (!drop || !pickup) continue
-    resolvedLocs.push(pickup, drop)
-    objectives.push(
-      createEmptyObjective({
-        commodity: leg.commodity,
-        totalScu: leg.totalScu,
-        pickups: [{ locationId: pickup.id, scu: leg.totalScu, confirmed: false }],
-        dropoffs: [{ locationId: drop.id, scu: leg.totalScu }],
-      }),
-    )
+  // Learn the contract's system first so “Stanton Gateway” picks the right side.
+  const scope: HaulScope = namedHaul ? haulScopeOf(namedHaul) : 'stellar'
+  const anchor = legs
+    .flatMap((leg) => [leg.dropRaw, ...leg.pickupRaws])
+    .map(unambiguousLocation)
+    .find((loc) => loc != null)
+  const match: HaulMatchContext | undefined = anchor ? { scope, anchors: [anchor] } : undefined
+  const resolve = (raw: string): Location | undefined => {
+    const ctx = createLocationResolveCtx({ nyxOnDuplicate: false })
+    return resolveContractLocation(raw, ctx, match) ?? resolveContractLocation(raw, ctx)
   }
-  if (!objectives.length) return null
-
-  const pickupIds = [...new Set(objectives.flatMap((o) => o.pickups.map((p) => p.locationId)))]
-  const dropoffIds = [...new Set(objectives.flatMap((o) => o.dropoffs.map((d) => d.locationId)))]
-  const totalScu = objectives.reduce((s, o) => s + o.totalScu, 0)
-  const haulTitle = title ?? 'Multi-Delivery Construction Run'
-  // Size comes from this contract's title only; the sidebar lists other sizes.
-  const haulType = haulTypeForStops(haulTitle, resolvedLocs)
-  const giver =
-    parseGiverName(giverText, { regionCrop: true }) ??
-    parseGiverName(fullFallback, { regionCrop: false }) ??
-    parseGiverName(text, { regionCrop: false })
-  const name = buildAutoMissionName({
-    giver,
-    haulType,
-    from: pickupIds.length === 1 ? resolvedLocs.find((l) => l.id === pickupIds[0])?.shortName : 'MULTI',
-    to: dropoffIds.length === 1 ? resolvedLocs.find((l) => l.id === dropoffIds[0])?.shortName : 'MULTI',
-    pickupCount: pickupIds.length,
-    dropoffCount: dropoffIds.length,
-  }) || `${haulTitle} | ${totalScu} SCU`
 
   const maxUnitScu =
     pickMaxCrateSize([
@@ -708,14 +859,69 @@ function parseConstructionHaul(
       { text, loose: false, weight: 1 },
     ]) ?? DEFAULT_MAX_UNIT_SCU
 
+  const resolvedLocs: Location[] = []
+  const groups: LegGroup[] = []
+  for (const leg of legs) {
+    const drop = resolve(leg.dropRaw)
+    const pickups = [...new Map(
+      leg.pickupRaws
+        .map(resolve)
+        .filter((loc): loc is Location => loc != null && loc.id !== drop?.id)
+        .map((loc) => [loc.id, loc] as const),
+    ).values()]
+    if (!drop || !pickups.length) continue
+    resolvedLocs.push(...pickups, drop)
+    addToLegGroups(groups, {
+      commodity: canonicalCommodity(leg.commodity),
+      totalScu: leg.totalScu,
+      pickups: buildStops(pickups.map((p) => p.id), leg.totalScu, maxUnitScu),
+      dropoffs: [{ locationId: drop.id, scu: leg.totalScu }],
+      estimated: pickups.length > 1,
+    })
+  }
+  if (!groups.length) return null
+  // Amounts read straight from the contract are not auto-balanced estimates.
+  const objectives = groups.map(({ estimated, ...g }) =>
+    createEmptyObjective({
+      ...g,
+      ...(g.dropoffs.length > 1 ? { dropoffAuto: false } : {}),
+      ...(g.pickups.length > 1 && !estimated ? { pickupAuto: false } : {}),
+    }),
+  )
+
+  const pickupIds = [...new Set(objectives.flatMap((o) => o.pickups.map((p) => p.locationId)))]
+  const dropoffIds = [...new Set(objectives.flatMap((o) => o.dropoffs.map((d) => d.locationId)))]
+  const totalScu = objectives.reduce((s, o) => s + o.totalScu, 0)
+  const haulTitle = title ?? namedHaul ?? 'Haul'
+  // Size comes from this contract's title only; the sidebar lists other sizes.
+  const haulType = namedHaul ?? haulTypeForStops(haulTitle, resolvedLocs)
+  const giverRaw =
+    parseGiverName(giverText, { regionCrop: true }) ??
+    parseGiverName(fullFallback, { regionCrop: false }) ??
+    parseGiverName(text, { regionCrop: false })
+  const giver = giverRaw && canonicalGiver(giverRaw)
+  const name = buildAutoMissionName({
+    giver,
+    rank,
+    haulType,
+    from: pickupIds.length === 1 ? resolvedLocs.find((l) => l.id === pickupIds[0])?.shortName : 'MULTI',
+    to: dropoffIds.length === 1 ? resolvedLocs.find((l) => l.id === dropoffIds[0])?.shortName : 'MULTI',
+    pickupCount: pickupIds.length,
+    dropoffCount: dropoffIds.length,
+  }) || `${haulTitle} | ${totalScu} SCU`
+
   return createMission({
     name: name || haulTitle,
     haulType,
+    rank,
     giver,
     commodity: objectives[0]?.commodity,
     totalScu,
     maxUnitScu,
-    rewardAuec: parseRewardAmount(rewardText) ?? parseRewardAmountFromFull(fullFallback),
+    rewardAuec:
+      parseRewardAmount(rewardText) ??
+      parseRewardAmountFromFull(infoText) ??
+      parseRewardAmountFromFull(fullFallback),
     pickupIds,
     dropoffIds,
     source: 'ocr',
@@ -823,9 +1029,10 @@ function parseStellarHaul(
     inferHaulType(pickupIds.length, dropoffs.length, name) ??
     DEFAULT_HAUL_TYPE
 
-  const giver =
+  const giverRaw =
     parseGiverName(giverText, { regionCrop: true }) ??
     parseGiverName(fullFallback, { regionCrop: false })
+  const giver = giverRaw && canonicalGiver(giverRaw)
 
   const pickups =
     pickupIds.length === 1
